@@ -31,7 +31,14 @@
               <span class="shelf-btn-label">{{ t('common.cancel') }}</span>
             </button>
           </template>
-          <button class="shelf-btn" type="button" :title="t('bookshelf.importLocal')" :aria-label="t('bookshelf.importLocal')" @click="triggerLocalBookUpload" :disabled="localBookUploading">
+          <button
+            class="shelf-btn"
+            type="button"
+            :title="t('bookshelf.importLocal')"
+            :aria-label="t('bookshelf.importLocal')"
+            @click="openLocalBookImport"
+            :disabled="localBookUploading"
+          >
             <svg v-if="!localBookUploading" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M12 3v12" />
               <path d="m7 8 5-5 5 5" />
@@ -41,7 +48,7 @@
               <path d="M21 12a9 9 0 0 0-15.55-6.2L3 8" />
               <path d="M3 3v5h5" />
             </svg>
-            <span class="shelf-btn-label">{{ localBookUploading ? t('common.loading') : t('bookshelf.importLocal') }}</span>
+            <span class="shelf-btn-label">{{ localBookUploading ? t('bookshelf.importing') : t('bookshelf.importLocal') }}</span>
           </button>
           <!-- 导出走桌面文件对话框(save dialog + 本地路径), 浏览器里没有等价能力。 -->
           <button
@@ -113,10 +120,10 @@
         ref="localBookFileInputRef"
         type="file"
         accept=".txt,.epub,.pdf,text/plain,application/epub+zip,application/pdf"
+        multiple
         class="hidden-input"
         @change="handleLocalBookFileChange"
       />
-
       <!-- Group Tabs -->
       <div class="group-tabs">
         <button
@@ -280,22 +287,40 @@
 
       <!-- Batch Toolbar -->
       <Transition name="slide-up">
-        <div v-if="shelfStore.editMode && shelfStore.selectedBookUrls.size > 0" class="batch-toolbar">
+        <div v-if="shelfStore.editMode && (shelfStore.selectedBookUrls.size > 0 || bulkDeleteProgress !== null)" class="batch-toolbar">
           <div class="batch-info">
-            {{ t('bookshelf.selectedCount', { count: shelfStore.selectedBookUrls.size }) }}
+            {{ t('bookshelf.selectedCount', { count: shelfStore.selectedBookUrls.size || bulkDeleteProgress?.total || 0 }) }}
           </div>
           <div class="batch-actions">
-            <button class="batch-btn" @click="handleBulkMove">
+            <button class="batch-btn" :disabled="bulkDeleteProgress !== null" @click="handleBulkMove">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14" /></svg>
               {{ t('bookshelf.moveToGroup') }}
             </button>
-            <button class="batch-btn danger" @click="handleBulkDelete">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M19 6v14a3 3 0 0 1-3-3H7c-1 0-2-1-2-2V6M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" /></svg>
-              {{ t('bookshelf.deleteSelected') }}
+            <button class="batch-btn danger" :disabled="bulkDeleteProgress !== null" @click="handleBulkDelete">
+              <svg v-if="bulkDeleteProgress === null" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M19 6v14a3 3 0 0 1-3-3H7c-1 0-2-1-2-2V6M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" /></svg>
+              <svg v-else class="spinning" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M21 12a9 9 0 0 0-15.55-6.2L3 8" />
+                <path d="M3 3v5h5" />
+              </svg>
+              {{ bulkDeleteProgress === null ? t('bookshelf.deleteSelected') : t('bookshelf.deleting') }}
             </button>
           </div>
         </div>
       </Transition>
+      <div
+        v-if="bulkDeleteProgress"
+        class="bulk-delete-progress"
+        role="status"
+        aria-live="polite"
+      >
+        <div class="bulk-delete-progress-head">
+          <span>{{ bulkDeleteProgress.text }}</span>
+          <strong>{{ bulkDeleteProgress.percent }}%</strong>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" :style="{ width: `${bulkDeleteProgress.percent}%` }"></div>
+        </div>
+      </div>
     </div>
 
     <!-- Book Detail Modal -->
@@ -313,6 +338,115 @@
       :submitting="groupSaving"
       @confirm="handleGroupConfirm"
     />
+    <div v-if="showLocalBookImport" class="modal-overlay" @click.self="closeLocalBookImport">
+      <div class="modal-content local-import-modal">
+        <div class="modal-header">
+          <h3>{{ t('bookshelf.localImportTitle') }}</h3>
+          <button
+            class="close-btn"
+            type="button"
+            :aria-label="t('common.close')"
+            :disabled="localBookUploading || creatingLocalBookGroup"
+            @click="closeLocalBookImport"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <div class="import-choice">
+            <button
+              class="import-choice-btn"
+              type="button"
+              :disabled="localBookUploading || creatingLocalBookGroup"
+              @click="chooseLocalBookFiles"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" />
+                <path d="M14 2v6h6" />
+              </svg>
+              <span>{{ appStore.isWebMode ? t('bookshelf.selectFiles') : t('bookshelf.selectMultiFiles') }}</span>
+            </button>
+            <button
+              v-if="isTauriRuntime()"
+              class="import-choice-btn"
+              type="button"
+              :disabled="localBookUploading || creatingLocalBookGroup"
+              @click="chooseLocalBookFolder"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M3 7a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+                <path d="M12 11v5M9 14h6" />
+              </svg>
+              <span>{{ t('bookshelf.selectFolder') }}</span>
+            </button>
+          </div>
+          <div v-if="!appStore.isWebMode" class="import-group">
+            <span class="import-label">{{ t('bookshelf.groupLabel') }}</span>
+            <div class="import-group-list">
+              <label
+                v-for="group in shelfStore.visibleGroups"
+                :key="group.groupId"
+                class="import-group-item"
+                :class="{ disabled: localBookUploading || creatingLocalBookGroup }"
+              >
+                <input
+                  v-model="localBookGroupIds"
+                  type="checkbox"
+                  :value="group.groupId"
+                  :disabled="localBookUploading || creatingLocalBookGroup"
+                />
+                <span>{{ group.groupName }}</span>
+              </label>
+              <p v-if="!shelfStore.visibleGroups.length" class="empty-group-hint">{{ t('bookshelf.noGroupsHint') }}</p>
+            </div>
+            <button
+              v-if="!showNewLocalBookGroup"
+              class="new-group-trigger"
+              type="button"
+              :disabled="localBookUploading || creatingLocalBookGroup"
+              @click="showNewLocalBookGroup = true"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+              {{ t('bookshelf.addGroup') }}
+            </button>
+            <div v-else class="new-group-row">
+              <input
+                v-model.trim="newLocalBookGroupName"
+                class="new-group-input"
+                :placeholder="t('bookshelf.groupNamePlaceholder')"
+                :disabled="localBookUploading || creatingLocalBookGroup"
+                @keyup.enter="createLocalBookGroup"
+              />
+              <button
+                class="new-group-save"
+                type="button"
+                :disabled="!newLocalBookGroupName || creatingLocalBookGroup || localBookUploading"
+                @click="createLocalBookGroup"
+              >
+                {{ creatingLocalBookGroup ? t('bookshelf.creatingGroup') : t('bookshelf.createGroupBtn') }}
+              </button>
+            </div>
+          </div>
+          <div v-if="localBookImportProgress" class="import-progress" role="status" aria-live="polite">
+            <div class="progress-track">
+              <div class="progress-fill" :style="{ width: `${localBookImportProgress.percent}%` }"></div>
+            </div>
+            <span>{{ localBookImportProgress.text }}</span>
+          </div>
+          <p v-if="localBookImportSummary" class="import-summary">{{ localBookImportSummary }}</p>
+        </div>
+        <div class="modal-footer">
+          <span class="import-hint">{{ appStore.isWebMode ? t('bookshelf.importHintWeb') : t('bookshelf.importHintDesktop') }}</span>
+          <button class="cancel-btn" type="button" :disabled="localBookUploading || creatingLocalBookGroup" @click="closeLocalBookImport">
+            {{ localBookImportSummary ? t('common.close') : t('common.cancel') }}
+          </button>
+        </div>
+      </div>
+    </div>
     <GroupManagerModal v-model="showGroupManager" />
 
     <CacheLibraryModal v-model="showCacheManager" />
@@ -323,10 +457,18 @@
 <script setup lang="ts">
 import { ref, computed, nextTick, onBeforeUnmount, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useReaderStore } from '../stores/reader'
 import { useAppStore } from '../stores/app'
-import { uploadEpubBook, uploadPdfBook, uploadTxtBook } from '../api/bookshelf'
+import {
+  importLocalBookFolder,
+  uploadEpubBook,
+  uploadPdfBook,
+  uploadTxtBook,
+  type LocalBookFolderImportFile,
+} from '../api/bookshelf'
+import { isTauriRuntime } from '../api/transport'
 import BookGrid from '../components/BookGrid.vue'
 import BookDetailModal from '../components/BookDetailModal.vue'
 import GroupSelectModal from '../components/bookshelf/GroupSelectModal.vue'
@@ -337,6 +479,7 @@ import ExportBookModal from '../components/ExportBookModal.vue'
 import { showContextMenu, type MenuItem } from '../composables/useContextMenu'
 import { BOOK_SORT_KEYS, BOOK_SORT_OPTIONS, bookSortLabel } from '../utils/bookshelfSort'
 import { filterShelfBooks } from '../utils/bookshelfFilter'
+import { groupMask as groupMaskFromIds } from '../utils/bookGroupBits'
 import { useGroupDragSort } from '../composables/useGroupDragSort'
 import type { Book, BookGroup, SearchBook } from '../types'
 import { t } from '../i18n'
@@ -446,6 +589,24 @@ watch(showDetail, (visible) => {
 const openingBookUrl = ref('')
 const localBookFileInputRef = ref<HTMLInputElement | null>(null)
 const localBookUploading = ref(false)
+const showLocalBookImport = ref(false)
+const localBookGroupIds = ref<number[]>([])
+const showNewLocalBookGroup = ref(false)
+const newLocalBookGroupName = ref('')
+const creatingLocalBookGroup = ref(false)
+const localBookImportProgress = ref<{
+  current: number
+  total: number
+  percent: number
+  text: string
+} | null>(null)
+const localBookImportSummary = ref('')
+const bulkDeleteProgress = ref<{
+  current: number
+  total: number
+  percent: number
+  text: string
+} | null>(null)
 
 /** 分组编辑器的目标书: 右键单本时是那一本, 批量时是所有选中书。
  *
@@ -491,38 +652,359 @@ onMounted(async () => {
   }
 })
 
-function triggerLocalBookUpload() {
-  if (localBookUploading.value) return
+function closeLocalBookImport() {
+  if (localBookUploading.value || creatingLocalBookGroup.value) return
+  closeLocalBookImportAfterUpload()
+}
+
+function chooseLocalBookFiles() {
+  if (localBookUploading.value || creatingLocalBookGroup.value) return
   localBookFileInputRef.value?.click()
+}
+
+function chooseLocalBookFolder() {
+  if (localBookUploading.value || creatingLocalBookGroup.value) return
+  if (!isTauriRuntime()) {
+    appStore.showToast(t('bookshelf.folderDesktopOnly'), 'warning')
+    return
+  }
+  void chooseLocalBookFolderDesktop()
+}
+
+async function chooseLocalBookFolderDesktop() {
+  if (localBookUploading.value || creatingLocalBookGroup.value) return
+  let selected: string | string[] | null
+  try {
+    selected = await openDialog({
+      directory: true,
+      multiple: true,
+      title: t('bookshelf.selectLocalFolderTitle'),
+    })
+  } catch (e: unknown) {
+    appStore.showToast((e as Error).message || t('bookshelf.openFolderFailed'), 'error')
+    return
+  }
+  const folders = Array.isArray(selected) ? selected : selected ? [selected] : []
+  if (!folders.length) return
+  await importLocalBookFolders(folders)
+}
+
+async function createLocalBookGroup() {
+  if (appStore.isWebMode) return
+  const name = newLocalBookGroupName.value.trim()
+  if (!name || creatingLocalBookGroup.value || localBookUploading.value) return
+  creatingLocalBookGroup.value = true
+  try {
+    const groupId = await shelfStore.saveGroup(name)
+    if (!showLocalBookImport.value) {
+      appStore.showToast(t('bookshelf.groupCreatedBackground'), 'success')
+      return
+    }
+    if (!groupId) {
+      appStore.showToast(t('bookshelf.groupCreatedNotChecked'), 'warning')
+      return
+    }
+    if (!localBookGroupIds.value.includes(groupId)) {
+      localBookGroupIds.value = [...localBookGroupIds.value, groupId]
+    }
+    newLocalBookGroupName.value = ''
+    showNewLocalBookGroup.value = false
+    appStore.showToast(t('bookshelf.groups.groupCreated'), 'success')
+  } catch (e: unknown) {
+    appStore.showToast((e as Error).message || t('bookshelf.groups.createFailed'), 'error')
+  } finally {
+    creatingLocalBookGroup.value = false
+  }
 }
 
 async function handleLocalBookFileChange(event: Event) {
   const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
+  const selectedFiles = Array.from(input.files ?? [])
   input.value = ''
-  if (!file) return
+  if (!selectedFiles.length) return
+  const supported = selectedFiles.filter((file) => isSupportedLocalBookName(file.name))
+  if (!supported.length) {
+    appStore.showToast(t('bookshelf.noSupportedFilesFound'), 'warning')
+    return
+  }
+  await runLocalBookImport(
+    supported.map((file) => ({
+      name: file.name,
+      load: () => uploadLocalBookFile(file),
+    })),
+    selectedFiles.length - supported.length,
+  )
+}
 
+function isSupportedLocalBookName(name: string) {
+  const lowerName = name.toLowerCase()
+  return lowerName.endsWith('.txt') || lowerName.endsWith('.epub') || lowerName.endsWith('.pdf')
+}
+
+function uploadLocalBookFile(file: File) {
   const lowerName = file.name.toLowerCase()
-  if (!lowerName.endsWith('.txt') && !lowerName.endsWith('.epub') && !lowerName.endsWith('.pdf')) {
-    appStore.showToast(t('bookshelf.importTypeWarning'), 'warning')
+  return lowerName.endsWith('.epub')
+    ? uploadEpubBook(file)
+    : lowerName.endsWith('.pdf')
+      ? uploadPdfBook(file)
+      : uploadTxtBook(file)
+}
+
+async function importLocalBookFolders(folders: string[]) {
+  localBookImportSummary.value = ''
+  const groupMask = groupMaskFromIds(localBookGroupIds.value)
+  const groupSelectionLocked = !appStore.isWebMode && groupMask > 0
+  const failed: Array<{ name: string; reason: string }> = []
+  const importedUrls: string[] = []
+  let importedCount = 0
+  let groupError = ''
+  let refreshError = false
+  localBookUploading.value = true
+  localBookImportProgress.value = {
+    current: 0,
+    total: folders.length,
+    percent: 0,
+    text: t('bookshelf.scanningFolder'),
+  }
+  try {
+    const results: LocalBookFolderImportFile[] = []
+    for (const [index, folder] of folders.entries()) {
+      try {
+        results.push(...await importLocalBookFolder(folder))
+      } catch (e: unknown) {
+        failed.push({ name: folder, reason: (e as Error).message || t('bookshelf.importFailedShort') })
+      }
+      localBookImportProgress.value = {
+        current: index + 1,
+        total: folders.length,
+        percent: Math.round(((index + 1) / folders.length) * 100),
+        text: t('bookshelf.folderProgress', { current: index + 1, total: folders.length }),
+      }
+    }
+    let duplicateResults = 0
+    const seen = new Set<string>()
+    for (const result of results) {
+      if (result.book && !seen.has(result.book.bookUrl)) {
+        seen.add(result.book.bookUrl)
+        importedUrls.push(result.book.bookUrl)
+        importedCount += 1
+      } else if (result.book) {
+        duplicateResults += 1
+      }
+      if (result.error) failed.push({ name: result.path, reason: result.error })
+      if (!result.book && !result.error) {
+        failed.push({ name: result.path, reason: t('bookshelf.importResultMissing') })
+      }
+    }
+    if ((failed.length || duplicateResults) && !importedUrls.length) {
+      localBookImportSummary.value = [
+        t('bookshelf.importZero'),
+        failed.length ? t('bookshelf.failedCountText', { count: failed.length }) : '',
+        failed.slice(0, 3).map((item) => `${item.name}: ${item.reason}`).join('，'),
+        duplicateResults ? t('bookshelf.duplicateCountText', { count: duplicateResults }) : '',
+      ].filter(Boolean).join('，')
+      appStore.showToast(localBookImportSummary.value, 'warning')
+      return
+    }
+    if (importedUrls.length) {
+      const finished = await finishLocalBookImport(
+        importedUrls,
+        groupMask,
+        duplicateResults,
+        groupSelectionLocked,
+      )
+      if (finished.outcome === 'refresh-error') refreshError = true
+      else if (finished.outcome === 'missing') groupError = `NEW_BOOKS_MISSING:${importedUrls.length}`
+      else if (finished.outcome === 'duplicate') groupError = `DUPLICATE_RESULTS:${duplicateResults}`
+      else if (finished.outcome === 'group-error') groupError = finished.failure || t('readerMessages.unknownError')
+    }
+    completeLocalBookImport(
+      importedCount,
+      failed,
+      0,
+      groupError,
+      refreshError,
+      groupSelectionLocked,
+    )
+  } finally {
+    localBookUploading.value = false
+    localBookImportProgress.value = null
+  }
+}
+
+async function runLocalBookImport(
+  files: Array<{ name: string; load: () => Promise<Book> }>,
+  ignoredFiles: number,
+) {
+  if (!files.length) return
+  localBookImportSummary.value = ''
+  const groupMask = groupMaskFromIds(localBookGroupIds.value)
+  const groupSelectionLocked = !appStore.isWebMode && groupMask > 0
+  const failed: Array<{ name: string; reason: string }> = []
+  let importedCount = 0
+  const importedUrls: string[] = []
+  let groupError = ''
+  let refreshError = false
+  localBookUploading.value = true
+  localBookImportProgress.value = {
+    current: 0,
+    total: files.length,
+    percent: 0,
+    text: t('bookshelf.preparingImport', { count: files.length }),
+  }
+  try {
+    for (const [index, file] of files.entries()) {
+      localBookImportProgress.value = {
+        current: index + 1,
+        total: files.length,
+        percent: Math.round((index / files.length) * 100),
+        text: t('bookshelf.importingProgress', { current: index + 1, total: files.length, name: file.name }),
+      }
+      try {
+        const book = await file.load()
+        importedCount += 1
+        importedUrls.push(book.bookUrl)
+      } catch (e: unknown) {
+        failed.push({ name: file.name, reason: (e as Error).message || t('bookshelf.importFailedShort') })
+      }
+      localBookImportProgress.value = {
+        current: index + 1,
+        total: files.length,
+        percent: Math.round(((index + 1) / files.length) * 100),
+        text: t('bookshelf.processedProgress', { current: index + 1, total: files.length }),
+      }
+    }
+
+    if (importedUrls.length) {
+      const finished = await finishLocalBookImport(
+        importedUrls,
+        groupMask,
+        0,
+        groupSelectionLocked,
+      )
+      if (finished.outcome === 'refresh-error') refreshError = true
+      else if (finished.outcome === 'missing') groupError = `NEW_BOOKS_MISSING:${importedUrls.length}`
+      else if (finished.outcome === 'group-error') groupError = finished.failure || t('readerMessages.unknownError')
+    }
+    completeLocalBookImport(
+      importedCount,
+      failed,
+      ignoredFiles,
+      groupError,
+      refreshError,
+      groupSelectionLocked,
+    )
+  } finally {
+    localBookUploading.value = false
+    localBookImportProgress.value = null
+  }
+}
+
+type LocalBookImportOutcome = 'applied' | 'refresh-error' | 'missing' | 'duplicate' | 'group-error'
+
+async function finishLocalBookImport(
+  importedUrls: string[],
+  groupMask: number,
+  duplicateCount: number,
+  requiresGroup: boolean,
+): Promise<{ outcome: LocalBookImportOutcome; failure?: string }> {
+  let outcome: LocalBookImportOutcome = 'applied'
+  let failure = ''
+  try {
+    await shelfStore.fetchBooks()
+  } catch {
+    return { outcome: 'refresh-error' }
+  }
+  const missing = importedUrls.filter((url) => (
+    !shelfStore.books.some((book) => book.bookUrl === url)
+  )).length
+  if (missing) outcome = 'missing'
+  else if (duplicateCount > 0) outcome = 'duplicate'
+  if (!missing && requiresGroup && !appStore.isWebMode) {
+    try {
+      await shelfStore.setBooksGroupMask(importedUrls, groupMask)
+    } catch (e: unknown) {
+      outcome = 'group-error'
+      failure = (e as Error).message || t('readerMessages.unknownError')
+    }
+  }
+  return { outcome, failure }
+}
+
+function completeLocalBookImport(
+  importedCount: number,
+  failed: Array<{ name: string; reason: string }>,
+  ignoredFiles: number,
+  groupError: string,
+  refreshError: boolean,
+  requiresGroups: boolean,
+) {
+  const failedFiles = failed.filter((item) => item.name !== t('bookshelf.groupLabel'))
+  const allApplied = !failedFiles.length && !refreshError && !groupError
+  if (allApplied) {
+    appStore.showToast(
+      ignoredFiles
+        ? t('bookshelf.skippedUnsupported', { imported: importedCount, skipped: ignoredFiles })
+        : t('bookshelf.importedCountText', { count: importedCount }),
+      ignoredFiles ? 'warning' : 'success',
+    )
+    closeLocalBookImportAfterUpload()
     return
   }
 
-  localBookUploading.value = true
-  try {
-    const book = lowerName.endsWith('.epub')
-      ? await uploadEpubBook(file)
-      : lowerName.endsWith('.pdf')
-        ? await uploadPdfBook(file)
-        : await uploadTxtBook(file)
-    await shelfStore.fetchBooks()
-    appStore.showToast(t('bookshelf.importSuccess', { name: book.name }), 'success')
-    await handleBookClick(book)
-  } catch (e: unknown) {
-    appStore.showToast((e as Error).message || t('bookshelf.localBookImportFailed'), 'error')
-  } finally {
-    localBookUploading.value = false
+  const missingMatch = groupError.match(/^NEW_BOOKS_MISSING:(\d+)$/)
+  const duplicateMatch = groupError.match(/^DUPLICATE_RESULTS:(\d+)$/)
+  const extra = missingMatch
+    ? t('bookshelf.missingBooksGroupNotApplied', { count: missingMatch[1] })
+    : duplicateMatch
+      ? t('bookshelf.duplicateGroupApplied', { count: duplicateMatch[1] })
+    : refreshError
+      ? requiresGroups
+        ? t('bookshelf.refreshFailedGroupNotApplied')
+        : t('bookshelf.refreshFailed')
+      : ''
+  const failureDetails = failedFiles
+    .slice(0, 3)
+    .map((item) => `${item.name}: ${item.reason}`)
+    .join('，')
+  const moreFailures = failedFiles.length > 3 ? t('bookshelf.moreFailuresCount', { count: failedFiles.length - 3 }) : ''
+  localBookImportSummary.value = [
+    t('bookshelf.importedCountText', { count: importedCount }),
+    failedFiles.length
+      ? t('bookshelf.failedCountText', { count: failedFiles.length })
+      : '',
+    failureDetails,
+    moreFailures,
+    groupError && !missingMatch && !duplicateMatch ? t('bookshelf.groupFailedReason', { reason: groupError }) : '',
+    ignoredFiles ? t('bookshelf.skippedUnsupportedOnly', { count: ignoredFiles }) : '',
+    extra,
+  ].filter(Boolean).join('，')
+  appStore.showToast(localBookImportSummary.value, 'warning')
+}
+
+function closeLocalBookImportAfterUpload() {
+  showLocalBookImport.value = false
+  localBookImportSummary.value = ''
+  localBookGroupIds.value = []
+  showNewLocalBookGroup.value = false
+  newLocalBookGroupName.value = ''
+}
+
+async function openLocalBookImport() {
+  if (localBookUploading.value || creatingLocalBookGroup.value) return
+  if (!appStore.isWebMode) {
+    try {
+      await shelfStore.fetchGroups({ preserveOnError: true })
+    } catch {
+      appStore.showToast(t('bookshelf.groupLoadFailedRetry'), 'error')
+      return
+    }
   }
+  localBookGroupIds.value = []
+  localBookImportSummary.value = ''
+  showNewLocalBookGroup.value = false
+  newLocalBookGroupName.value = ''
+  showLocalBookImport.value = true
 }
 
 async function handleBookClick(book: Book | SearchBook) {
@@ -640,14 +1122,102 @@ watch(() => shelfStore.activeGroupId, async (groupId) => {
 })
 
 async function handleBulkDelete() {
+  if (bulkDeleteProgress.value !== null) return
   const count = shelfStore.selectedBookUrls.size
+  if (count === 0) return
   const ok = await appStore.confirmDialog(t('bookshelf.confirmBatchDelete', { count }), { title: t('bookshelf.batchDeleteTitle'), danger: true })
   if (!ok) return
+  const selectedCount = shelfStore.selectedBookUrls.size
+  if (selectedCount === 0) return
+  let settled = false
+  bulkDeleteProgress.value = {
+    current: 0,
+    total: selectedCount,
+    percent: 0,
+    text: t('bookshelf.bulkDeleteRemoving'),
+  }
   try {
-    await shelfStore.bulkDelete()
-    appStore.showToast(t('bookshelf.batchDeleteSuccess', { count }), 'success')
+    const result = await shelfStore.bulkDelete((progress) => {
+      const percent = progress.total > 0
+        ? Math.round((progress.current / progress.total) * 100)
+        : 0
+      bulkDeleteProgress.value = {
+        current: progress.current,
+        total: selectedCount,
+        percent: (
+          progress.stage === 'deleting'
+            ? 0
+            : progress.stage === 'removed'
+              ? 0
+              : progress.stage === 'cleanup'
+              ? Math.round(percent * 0.7)
+              : progress.stage === 'files'
+                ? 70 + Math.round((progress.current / Math.max(1, progress.total)) * 20)
+                : 95
+        ),
+        text: progress.stage === 'deleting'
+          ? t('bookshelf.bulkDeleteRemoving')
+          : progress.stage === 'removed'
+            ? t('bookshelf.bulkDeleteCleaningCache')
+          : progress.stage === 'done'
+            ? t('bookshelf.bulkDeleteTidying')
+            : progress.stage === 'files'
+              ? t('bookshelf.bulkDeleteCleaningFiles', { current: progress.current, total: progress.total })
+              : t('bookshelf.deleting'),
+      }
+    })
+    if (result.removedUrls.length === 0) {
+      bulkDeleteProgress.value = {
+        ...bulkDeleteProgress.value!,
+        current: 0,
+        total: selectedCount,
+        percent: 100,
+        text: t('bookshelf.bulkDeleteNoBooks'),
+      }
+      appStore.showToast(t('bookshelf.bulkDeleteNotInShelf'), 'warning')
+    } else if (
+      result.cacheCleanupFailed > 0
+      || result.fileCleanupFailed > 0
+      || result.removedUrls.length < selectedCount
+    ) {
+      bulkDeleteProgress.value = {
+        ...bulkDeleteProgress.value!,
+        current: result.deleted,
+        total: selectedCount,
+        percent: 100,
+        text: t('bookshelf.bulkDeleteDeletedCount', { count: result.deleted }),
+      }
+      const failedParts = [
+        result.cacheCleanupFailed > 0 ? t('bookshelf.bulkDeleteCacheFailed', { count: result.cacheCleanupFailed }) : '',
+        result.fileCleanupFailed > 0 ? t('bookshelf.bulkDeleteFileFailed', { count: result.fileCleanupFailed }) : '',
+      ].filter(Boolean)
+      const unmatched = selectedCount - result.removedUrls.length
+      if (unmatched > 0) failedParts.push(t('bookshelf.bulkDeleteUnmatched', { count: unmatched }))
+      appStore.showToast(
+        t('bookshelf.bulkDeletePartial', { deleted: result.deleted, detail: failedParts.length ? `，${failedParts.join('、')}` : '' }),
+        'warning',
+      )
+    } else {
+      bulkDeleteProgress.value = {
+        ...bulkDeleteProgress.value!,
+        current: result.deleted,
+        total: selectedCount,
+        percent: 100,
+        text: t('bookshelf.bulkDeleteDone'),
+      }
+      appStore.showToast(t('bookshelf.batchDeleteSuccess', { count: result.deleted }), 'success')
+    }
+    settled = true
   } catch (e: any) {
-    appStore.showToast(e.message, 'error')
+    appStore.showToast(e.message || t('bookshelf.bulkDeleteFailed'), 'error')
+  } finally {
+    if (settled) {
+      window.setTimeout(() => {
+        bulkDeleteProgress.value = null
+      }, 900)
+    } else {
+      bulkDeleteProgress.value = null
+    }
   }
 }
 
@@ -784,7 +1354,8 @@ onBeforeUnmount(() => {
 
 .shelf-content {
   height: 100%;
-  max-width: var(--content-max-width);
+  width: 100%;
+  max-width: 1760px;
   margin: 0 auto;
   padding: 0 var(--space-6);
   display: flex;
@@ -792,9 +1363,306 @@ onBeforeUnmount(() => {
   min-height: 0;
 }
 
+@media (min-width: 1600px) {
+  .shelf-content {
+    max-width: 1920px;
+    padding-inline: var(--space-10);
+  }
+}
+
 
 .hidden-input {
   display: none;
+}
+
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-overlay);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding:
+    calc(16px + var(--safe-area-top))
+    calc(16px + var(--safe-area-right))
+    calc(16px + var(--safe-area-bottom))
+    calc(16px + var(--safe-area-left));
+  background: rgba(0, 0, 0, 0.42);
+  backdrop-filter: blur(4px);
+}
+
+.modal-content {
+  width: min(460px, 100%);
+  max-height: calc(var(--app-height, 100dvh) - var(--safe-area-top) - var(--safe-area-bottom) - 32px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--color-border-light);
+  border-radius: var(--radius-xl);
+  background: var(--color-bg-elevated);
+  box-shadow: var(--shadow-xl);
+}
+
+.modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding: var(--space-4) var(--space-5);
+  border-bottom: 1px solid var(--color-border-light);
+}
+
+.modal-header h3 {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: 600;
+}
+
+.close-btn {
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-tertiary);
+}
+
+.close-btn:hover {
+  background: var(--color-bg-hover);
+  color: var(--color-text);
+}
+
+.close-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.close-btn svg {
+  width: 17px;
+  height: 17px;
+}
+
+.modal-body {
+  padding: var(--space-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  overflow-y: auto;
+}
+
+.modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-5);
+  border-top: 1px solid var(--color-border-light);
+}
+
+.import-choice {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.import-choice-btn {
+  min-height: 82px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-sunken);
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.import-choice-btn:hover:not(:disabled) {
+  border-color: var(--color-primary-soft-border);
+  background: var(--color-primary-soft-bg);
+  color: var(--color-primary-soft-text);
+}
+
+.import-choice-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.import-choice-btn svg {
+  width: 22px;
+  height: 22px;
+}
+
+.import-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.import-label {
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.import-group-list {
+  max-height: 190px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+}
+
+.import-group-item {
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-md);
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+.import-group-item:hover {
+  background: var(--color-bg-hover);
+}
+
+.local-import-modal .import-group-item.disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.import-group-item input {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+  accent-color: var(--color-primary);
+}
+
+.empty-group-hint {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  color: var(--color-text-tertiary);
+  font-size: var(--text-sm);
+}
+
+.new-group-trigger {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-primary);
+  font-size: var(--text-sm);
+}
+
+.new-group-trigger:hover {
+  background: var(--color-primary-soft-bg);
+}
+
+.new-group-trigger svg {
+  width: 15px;
+  height: 15px;
+}
+
+.new-group-row {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.new-group-input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-sunken);
+  color: var(--color-text);
+}
+
+.new-group-input:focus {
+  outline: none;
+  border-color: var(--color-primary);
+}
+
+.new-group-save,
+.cancel-btn {
+  min-height: 34px;
+  padding: 0 var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+}
+
+.new-group-save {
+  border-color: var(--color-primary-soft-border);
+  background: var(--color-primary-soft-bg);
+  color: var(--color-primary-soft-text);
+}
+
+.new-group-save:disabled,
+.cancel-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.import-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+}
+
+.progress-track {
+  height: 5px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--color-bg-sunken);
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-primary);
+  transition: width var(--duration-fast);
+}
+
+@media (max-width: 480px) {
+  .import-choice {
+    grid-template-columns: 1fr;
+  }
+
+  .import-choice-btn {
+    min-height: 58px;
+    flex-direction: row;
+  }
+}
+
+.import-hint {
+  color: var(--color-text-tertiary);
+  font-size: var(--text-xs);
+}
+
+.import-summary {
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
 }
 
 .shelf-header {
@@ -802,6 +1670,12 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   padding: var(--space-6) 0 var(--space-3);
+}
+
+@media (min-width: 1600px) {
+  .shelf-header {
+    padding-top: var(--space-8);
+  }
 }
 
 .shelf-title {
@@ -860,7 +1734,8 @@ onBeforeUnmount(() => {
   border-color: var(--color-primary-soft-border);
 }
 
-.shelf-btn .spinning {
+.shelf-btn .spinning,
+.batch-btn .spinning {
   animation: shelf-spin 0.9s linear infinite;
 }
 
@@ -1231,9 +2106,44 @@ onBeforeUnmount(() => {
   color: var(--color-danger);
 }
 
+.batch-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
 .batch-btn svg {
   width: 16px;
   height: 16px;
+}
+
+.bulk-delete-progress {
+  position: fixed;
+  left: 50%;
+  bottom: calc(76px + 88px);
+  z-index: calc(var(--z-sticky) + 4);
+  width: min(420px, calc(100% - var(--space-8)));
+  padding: var(--space-3) var(--space-4);
+  transform: translateX(-50%);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-bg-elevated);
+  box-shadow: var(--shadow-lg);
+}
+
+.bulk-delete-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin-bottom: var(--space-2);
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+}
+
+.bulk-delete-progress-head strong {
+  flex-shrink: 0;
+  color: var(--color-text);
+  font-variant-numeric: tabular-nums;
 }
 
 /* slide-up transition */
@@ -1314,6 +2224,10 @@ onBeforeUnmount(() => {
     justify-content: space-between;
   }
   .batch-info { display: none; }
+
+  .bulk-delete-progress {
+    bottom: calc(76px + 84px);
+  }
 }
 
 @media (max-width: 420px) {

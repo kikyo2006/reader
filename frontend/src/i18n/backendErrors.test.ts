@@ -78,5 +78,7 @@ describe('backendErrors localization', () => {
     setLocale('vi-VN')
     expect(localizeErrorMessage('请选择章节')).toBe('Vui lòng chọn chương')
     expect(localizeErrorMessage('正文解析为空, 未写入缓存')).toBe('Nội dung phân tích trống, chưa lưu vào bộ nhớ đệm')
+    expect(localizeErrorMessage('书源搜索超时')).toBe('Tìm kiếm nguồn sách quá thời gian')
+    expect(localizeErrorMessage('规则名称不能为空')).toBe('Tên quy tắc không được để trống')
   })
 })

@@ -3,7 +3,6 @@
     class="reader-view"
     :class="{ 'disable-system-callout': disableSystemCallout }"
     :style="{
-      background: readerWindowBackground,
       color: effectiveFontColor,
       colorScheme: readerColorScheme,
       fontFamily: currentFontFamily,
@@ -75,6 +74,7 @@
     <ReaderMobileControls
       :show="showControls || !!store.activePanel"
       :mini="appStore.miniMode"
+      :has-background="hasReaderBackground"
       :can-add-to-shelf="canAddToShelf"
       :adding-to-shelf="addingToShelf"
       @goHome="goHome"
@@ -95,6 +95,7 @@
       <div
         v-if="store.isAutoScrolling"
         class="auto-reading-status"
+        :class="{ 'controls-open': showControls || !!store.activePanel }"
         role="status"
         aria-live="polite"
         :style="{
@@ -153,7 +154,10 @@
         'horizontal-page-mode': isHorizontalPageMode,
         'tts-panel-open': ttsPanelOpen,
       }"
-      :style="{ '--tts-panel-inset': `${ttsPanelInset}px` }"
+      :style="{
+        '--tts-panel-inset': `${ttsPanelInset}px`,
+        '--reader-line-inset': `${readerLineInset}px`,
+      }"
       ref="scrollContainerRef"
       @scroll="handleScroll"
       @load.capture="handleReaderImageLoad"
@@ -238,6 +242,7 @@
                   class="chapter-text horizontal-page-content"
                   :style="{
                     '--p-spacing': config.paragraphSpacing + 'em',
+                    '--reader-line-height': config.lineHeight.toString(),
                   }"
                   v-html="page"
                 ></div>
@@ -263,6 +268,7 @@
             class="chapter-text"
             :style="{
               '--p-spacing': config.paragraphSpacing + 'em',
+              '--reader-line-height': config.lineHeight.toString(),
             }"
             v-html="formattedContent"
           ></div>
@@ -307,6 +313,7 @@
             :data-chapter-index="chapter.index"
             :style="{
               '--p-spacing': config.paragraphSpacing + 'em',
+              '--reader-line-height': config.lineHeight.toString(),
             }"
             v-html="chapter.html"
           ></div>
@@ -473,27 +480,36 @@ import {
   shouldShowChapterLoading,
 } from '../utils/readerChapterLoading'
 import { shouldPreferServerReadingPosition, toMillis, type ReadingPositionSnapshot } from '../utils/readingPosition'
-import { isLocalBook, isLocalEpubBook } from '../utils/localBook'
+import { isLocalBook, isLocalEpubBook, isLocalTxtBook } from '../utils/localBook'
 import { PDF_PAGE_ATTR, isPdfBook, releasePdfBook, renderPdfChapterPages } from '../utils/pdfPages'
 import { rewriteCssAssetUrls, toReaderAssetUrl } from '../utils/localEpubAsset'
-import { readerWindowBackground as composeReaderWindowBackground } from '../utils/readerBackground'
-import { processSourceImageOptions, reserveImageSpace } from '../utils/sourceImageOptions'
+import {
+  processSourceImageOptions,
+  reserveImageSpace,
+  settleReaderImageLayout,
+} from '../utils/sourceImageOptions'
 import { repairSourceImageHtml } from '../utils/sourceImageHtml'
+import { sanitizeEpubChapterHtml, sanitizeSourceChapterHtml } from '../utils/readerHtmlSanitize'
 import { handleReaderFontSizeWheel } from '../utils/readerFontSize'
 import { t } from '../i18n'
 import { createReaderProgressAutoSaveScheduler, createReaderProgressExitSaver } from '../utils/readerProgressAutoSave'
 import {
-  animatePageScrollBy,
   animatePageScrollTo,
   cancelPageScrollAnimation,
-  getReaderPageStep,
+  clearContinuousPageHistory,
+  getReaderPageBottomClip,
+  findContinuousPageTarget,
+  findReaderPageTargetFrom,
+  getPageScrollAnimationTarget,
+  invalidateReaderPageLayoutCache,
+  isPageScrollAnimating,
 } from '../utils/readerPaging'
 import {
   clampReaderPageIndex,
   readerLandingPageIndexAfterPrevChapter,
   readerPageIndexFromProgress,
 } from '../utils/readerPageIndex'
-import { splitParagraphsAroundExisting } from '../utils/readerParagraph'
+import { splitParagraphs, splitParagraphsAroundExisting } from '../utils/readerParagraph'
 import { resolveReaderBackground } from '../utils/readerColor'
 import { canAddCurrentBookToShelf, resolveShelfMembership } from '../utils/readerShelf'
 import { resetFullscreenIntent, toggleAppFullscreen } from '../composables/useAppFullscreen'
@@ -587,9 +603,6 @@ const loadStageText = computed(() => {
 const theme = computed(() => store.readerTheme)
 const effectiveFontColor = computed(() => theme.value.fontColor)
 const effectiveTextOpacity = computed(() => config.value.readerTextOpacity)
-const readerWindowBackground = computed(() => (
-  composeReaderWindowBackground(theme.value.body, config.value.readerWindowOpacity)
-))
 /** 选区背景固定为正文色，文字按背景亮度取黑/白，避免浅色主题下文字发灰看不清。 */
 const selectionTextColor = computed(() => {
   const hex = theme.value.fontColor.replace('#', '')
@@ -625,8 +638,13 @@ const readerColorScheme = computed(() => store.isNight || theme.value.name === '
 
 const scrollContainerRef = ref<HTMLElement>()
 const chapterTextRef = ref<HTMLElement>()
-/** 上/下工具栏是否呼出。代理到 store, 让标题栏(在 App 顶层渲染)也能读到,
- *  以便在呼出工具栏时从透明转为实色。 */
+let readerPageClipToken = 0
+/** 上一次连续阅读翻页命令的最终目标；用来区分「补间自己滚到位」和用户手动滚动。 */
+let lastContinuousPageTarget: number | null = null
+/** 正文区上下留白（px）。让可视正文高度恰好是行高的整数倍，页顶页底才能同时对齐整行。 */
+const readerLineInset = ref(0)
+/** 上/下工具栏是否呼出。代理到 store, 让标题栏(在 App 顶层渲染)也能读到：
+ *  无背景图时标题栏保持透明，有背景图时切成与工具栏同层的玻璃。 */
 const showControls = computed({
   get: () => store.readerControlsVisible,
   set: (value: boolean) => { store.readerControlsVisible = value },
@@ -1268,12 +1286,24 @@ function queueLoadedImagePagination(image: unknown) {
 }
 
 function handleReaderImageLoad(event: Event) {
-  queueLoadedImagePagination(event.target)
+  const image = event.target
+  if (!(image instanceof HTMLImageElement)) return
+  if (!isHorizontalPageMode.value) {
+    settleReaderImageLayout(image)
+    const container = scrollContainerRef.value
+    invalidateReaderPageLayoutCache(container)
+  }
+  queueLoadedImagePagination(image)
 }
 
 function handleViewportChange() {
   syncViewportSize()
   checkMedia()
+  updateReaderLineInset()
+  // 视口尺寸变了，行盒与页起点都会重排，旧历史不能再用来回退。
+  clearContinuousPageHistory(scrollContainerRef.value)
+  lastContinuousPageTarget = null
+  updateReaderPageBottomClip(scrollContainerRef.value)
   scheduleRestoreReadingPosition()
 }
 
@@ -1336,7 +1366,10 @@ function formatChapterHtml(rawText: string) {
   // 字号字体, 还会按阅读器设置重写每个 <p> 的 margin, 恰好把这些样式全部抵消。
   if (isEpubChapterHtml(text)) {
     const wrapper = document.createElement('div')
-    wrapper.innerHTML = text
+    // 后端导入时已做标签白名单；前端再清洗一次，防止解析失败的回退路径把
+    // 原始 XHTML 直接送进 WebView。EPUB 需要保留 <style> 与 SVG，不能用
+    // 书源那套 `html` profile。
+    wrapper.innerHTML = sanitizeEpubChapterHtml(text)
     // 原书样式从正文流里摘出来注入文档 head: 样式已按 `.epub-chapter-content`
     // 作用域化, 放在 head 同样只作用于本章容器; 留在正文里则会被分页逻辑当成
     // 内联内容包进 <p>, 一旦该页被切分, `Range.cloneContents` 会切出半截 CSS。
@@ -1350,7 +1383,9 @@ function formatChapterHtml(rawText: string) {
   const wrapper = document.createElement('div')
 
   if (/<[a-z][\s\S]*>/i.test(text)) {
-    wrapper.innerHTML = repairSourceImageHtml(text)
+    // 先修书源图片里的字面量选项，再统一清洗。必须清洗在 `innerHTML` 之前：
+    // 直接写入再清洗的话，`<img onerror>` 在解析阶段就已经可能触发。
+    wrapper.innerHTML = sanitizeSourceChapterHtml(repairSourceImageHtml(text))
     normalizeSourceTypography(wrapper)
     const paragraphs = Array.from(wrapper.querySelectorAll('p')) as HTMLParagraphElement[]
     paragraphs.forEach((paragraph) => {
@@ -1375,6 +1410,8 @@ function formatChapterHtml(rawText: string) {
       spacingEm: config.value.paragraphSpacing,
       firstLineIndent: config.value.firstLineIndent,
     })
+    // div/section 逐段排版的书源: 分段器不会动这类结构, 在这里补段距与缩进。
+    applyParagraphSpacingToLeafBlocks(wrapper)
   } else {
     wrapper.innerHTML = text
       .split(/\n/)
@@ -1805,7 +1842,7 @@ const {
   armPreviousAutoLoad,
   getContinuousSections,
   scrollToContinuousChapter,
-  pruneReadChapters,
+  scheduleContinuousPrune,
   clearContinuousChapters,
   disposeContinuousReading,
 } = useContinuousReading(
@@ -1854,12 +1891,12 @@ function pageForward() {
     clearAfterPageTurn()
     return
   }
-  const step = getPageStep(container)
   if (container.scrollTop + container.clientHeight >= container.scrollHeight - 10) {
+    clearReaderPageBottomClip(true)
     nextChapter()
     return
   }
-  scrollPageBy(container, step)
+  scrollPageToDirection(container, 'forward')
 }
 
 function pageBackward() {
@@ -1885,12 +1922,12 @@ function pageBackward() {
     clearAfterPageTurn()
     return
   }
-  const step = getPageStep(container)
   if (container.scrollTop <= 10) {
+    clearReaderPageBottomClip(true)
     prevChapter()
     return
   }
-  scrollPageBy(container, -step)
+  scrollPageToDirection(container, 'backward')
 }
 
 /** 声明"这次进上一章要落在末页"。只在左右分页下的跨章回退调用。 */
@@ -1986,23 +2023,147 @@ function goHome() {
  */
 const EPUB_NO_INDENT_CLASS = 'reader-no-indent'
 
+/** 有文字的 EPUB 正文段落: 用于把原书 line-height 拉回阅读器设置。 */
+const EPUB_PROSE_LINE_HEIGHT_CLASS = 'reader-prose-line-height'
+
 /** 分页模式下用来请求"首行缩进"的类(与书源正文共用, 分页器已认识它)。 */
 const READER_INDENT_CLASS = 'reader-indent'
+
+/** 给正文块打上行高标记并直接引用 `.chapter-text` 上的 `--reader-line-height`。
+ *
+ *  用变量而不是 `inherit`: 原书经常给外层 div 写 `line-height:130%`(遮天就是
+ *  body/p/div 三条都写), `inherit` 只会拿到最近父元素的值, 仍然是原书行高。
+ *  变量直接取阅读器设置, 不依赖父链; 改行高时也不需要重算章节 HTML。 */
+function markEpubProseLineHeight(element: HTMLElement) {
+  element.classList.add(EPUB_PROSE_LINE_HEIGHT_CLASS)
+  element.style.setProperty('line-height', 'var(--reader-line-height)', 'important')
+}
+
+/** 元素是否有直接文字节点(不含子元素里的文字)。 */
+function hasDirectText(element: HTMLElement): boolean {
+  return Array.from(element.childNodes).some(
+    (node) => node.nodeType === Node.TEXT_NODE && (node.textContent || '').trim() !== '',
+  )
+}
 
 function applyEpubFirstLineIndent(root: HTMLElement) {
   const container = root.classList.contains(EPUB_SCOPE_CLASS)
     ? root
     : root.querySelector<HTMLElement>(`.${EPUB_SCOPE_CLASS}`)
   if (!container) return
-  // 关闭: 打标记, 由样式表统一强制清零(用户明确要求, 优先于原书)。
-  container.classList.toggle(EPUB_NO_INDENT_CLASS, !config.value.firstLineIndent)
-  // 开启: 上下滑动模式不必干预(原书 CSS 自然生效); 左右翻页模式下容器会被
-  // 分页器展开, 必须靠段落上的类把缩进"带"到分页输出里。
-  if (config.value.firstLineIndent && isHorizontalPageMode.value) {
-    container.querySelectorAll<HTMLElement>('p').forEach((paragraph) => {
-      paragraph.classList.add(READER_INDENT_CLASS)
-    })
+  const enabled = config.value.firstLineIndent
+  // 关闭: 容器打标记, 由样式表统一清零; 段落本身也写内联 !important 0,
+  // 保证分页测量端和实际页都不会再套用原书缩进。
+  container.classList.toggle(EPUB_NO_INDENT_CLASS, !enabled)
+  // 开启: 不能只依赖原书 CSS —— 很多 EPUB(例如只有 margin、没有 text-indent 的
+  // 排版)本身根本不缩进, 用户打开开关后会以为什么都没发生。手机端
+  // EpubDirectDocumentBuilder 是给正文段落打标记后用 `!important` 强制缩进,
+  // 这里照做: p 和 div/section 等叶级段落都加类并写内联值。
+  // 内联值同时解决左右分页: 测量容器在 .chapter-text 作用域外, 只靠类的话
+  // 实际页缩进、测量端不缩进, 行宽会不一致。
+  const paragraphs = Array.from(
+    container.querySelectorAll<HTMLElement>('p, div, section, article, blockquote, center'),
+  )
+  paragraphs.forEach((element) => {
+    if (!(element.textContent || '').trim()) return
+    if (element.tagName !== 'P') {
+      if (!SOURCE_PARAGRAPH_BLOCK_TAGS.has(element.tagName)) return
+      // 容器不缩进, 只处理直接承载正文的叶级块。
+      if (element.querySelector(PARAGRAPH_BLOCK_DESCENDANT_SELECTOR)) return
+    }
+    element.classList.toggle(READER_INDENT_CLASS, enabled)
+    // 行高同理: 原书把 line-height 写在段落/包装 div 的类上会压过阅读器设置。
+    markEpubProseLineHeight(element)
+    // 开启写 2em; 关闭写 !important 的 0。都用内联 !important, 不只是为了压原书
+    // —— 左右分页的测量容器不在 scoped 作用域里, 只靠 `.reader-no-indent` 那条
+    // CSS 时测量端仍会套用原书缩进, 实际页却被清零, 行宽对不上。内联值两边都看得到。
+    if (enabled) element.style.setProperty('text-indent', '2em', 'important')
+    else element.style.setProperty('text-indent', '0', 'important')
+  })
+  // 列表项、表格单元格、代码块、图注等也可能直接承载正文; 书源 CSS 如果给
+  // li/td/pre 单独写了 line-height, 不标记的话这些区域的段落行高仍然调不动。
+  // 同时兜住「容器里既有 p 又有直接文字」的畸形排版: 这种 div 在第一轮会被
+  // 当成容器跳过, 但直接文字仍继承原书的 line-height。
+  const otherBlocks = Array.from(
+    container.querySelectorAll<HTMLElement>(
+      'div, section, article, blockquote, center, li, td, th, dd, dt, pre, figcaption, caption, address',
+    ),
+  )
+  otherBlocks.forEach((element) => {
+    if (!(element.textContent || '').trim()) return
+    if (hasDirectText(element) || !element.querySelector(PARAGRAPH_BLOCK_DESCENDANT_SELECTOR)) {
+      markEpubProseLineHeight(element)
+    }
+  })
+  // 有些 EPUB 把整段文字塞在 p > span(或 font/b 等内联标签)里, 并给 span 单独
+  // 写 line-height; p 上的行高管不到这个内联盒, 字号大的 span 会把行距撑住。
+  // 只处理直接带文字的内联标签, 标题内的内联标签跳过, 保持标题自己的行高。
+  const inlineTextCarriers = Array.from(
+    container.querySelectorAll<HTMLElement>(
+      'span, a, b, strong, em, i, u, font, small, mark, sub, sup, code, kbd, samp, var, cite, q, abbr, time, label, ruby, rb, rt, rp',
+    ),
+  )
+  inlineTextCarriers.forEach((element) => {
+    if (!hasDirectText(element)) return
+    if (element.closest('h1, h2, h3, h4, h5, h6')) return
+    markEpubProseLineHeight(element)
+  })
+}
+
+/** 书源正文里可能直接承载正文的块级标签。
+ *
+ *  手机端 TextChapterLayout 用 isHtmlBlock 把 div/section 等块级元素一律当作
+ *  段落边界, 所以 div 分段的书源也能拿到段距和首行缩进。这里取同样的常用子集;
+ *  标题、表格、列表有自己的排版, 不套段落间距。 */
+const SOURCE_PARAGRAPH_BLOCK_TAGS = new Set(['DIV', 'SECTION', 'ARTICLE', 'BLOCKQUOTE', 'CENTER'])
+
+/** 块级后代: 只要命中一个, 当前元素就是容器而不是段落, 不能补 margin。 */
+const PARAGRAPH_BLOCK_DESCENDANT_SELECTOR = [
+  'p', 'div', 'section', 'article', 'blockquote', 'center',
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+  'table', 'thead', 'tbody', 'tr', 'td', 'th',
+  'ul', 'ol', 'li', 'pre', 'figure', 'figcaption', 'hr',
+].join(', ')
+
+/** 给书源正文的「叶级块」补段落间距和首行缩进。
+ *
+ *  背景: 上面的 <p> 循环只认 `<p>`; splitParagraphsAroundExisting 遇到含
+ *  div/table 的片段会返回 null, 调用方原样保留结构。readerParagraph 的注释写的
+ *  「退回只补 margin、不动结构」原本由 applyParagraphSpacingToBlockChildren
+ *  承担, 97954fc 换成分段器时把它删了 —— 于是 div 分段的书源调段距完全没反应。
+ *  这里把兜底补回来。
+ *
+ *  只处理叶级块: 外层容器的高度已经由子块撑开, 再补 margin 会凭空多出一段。
+ *  块内若还有 <br>, 优先按书源同样的规则拆成 <p>(拆不动再退回只补 margin),
+ *  这样 `<div>甲<br>乙</div>` 这种源也能逐段生效。 */
+function applyParagraphSpacingToLeafBlocks(root: HTMLElement) {
+  const options = {
+    spacingEm: config.value.paragraphSpacing,
+    firstLineIndent: config.value.firstLineIndent,
   }
+  root.querySelectorAll<HTMLElement>('div, section, article, blockquote, center').forEach((block) => {
+    if (!SOURCE_PARAGRAPH_BLOCK_TAGS.has(block.tagName)) return
+    if (!(block.textContent || '').trim()) return
+    if (block.querySelector(PARAGRAPH_BLOCK_DESCENDANT_SELECTOR)) return
+
+    // 块内 <br> 是显式分段信号: 拆成独立 <p>, 间距/缩进才能逐段生效。
+    // splitParagraphs 只认可安全的行内结构, 遇到表格之类会返回 null。
+    if (block.querySelector('br')) {
+      const split = splitParagraphs(block.innerHTML, options)
+      if (split !== null) {
+        block.innerHTML = split
+        return
+      }
+    }
+
+    block.style.marginTop = '0'
+    block.style.marginBottom = `${options.spacingEm}em`
+    // 块级段落不走分页器的 normalizeParagraphHtml(它只认 <p>), 分页测量容器又
+    // 在 .chapter-text 作用域外; 缩进必须写成内联, 实际页和测量端才一致。
+    // 关闭时不强行抹掉源里自带的行内缩进, 与 <p> 的行为保持一致。
+    if (options.firstLineIndent) block.style.textIndent = '2em'
+    block.classList.toggle(READER_INDENT_CLASS, options.firstLineIndent)
+  })
 }
 
 function normalizeSourceTypography(root: HTMLElement) {
@@ -2066,6 +2227,10 @@ async function jumpToRenderedContinuousChapter(targetIndex: number) {
   const chapter = getContinuousChapter(targetIndex)
   if (!chapter) return false
 
+  // 主动跳章不是翻页序列的一部分，旧页起点历史立即作废。
+  cancelPageScrollAnimation(scrollContainerRef.value)
+  clearContinuousPageHistory(scrollContainerRef.value)
+  lastContinuousPageTarget = null
   // Adjacent chapter already on screen: scroll to its top instead of
   // refetching and rebuilding the whole continuous list.
   suppressContinuousScrollSyncUntil = Date.now() + 500
@@ -2074,10 +2239,8 @@ async function jumpToRenderedContinuousChapter(targetIndex: number) {
   // 主动跳章落在章节开头, 不恢复上次位置
   markSkipPositionRestore(targetIndex)
   setContinuousActiveChapter(targetIndex, chapter.content, 0)
-  // Marking the chapter read queues pruneReadChapters (hide-read mode) via
-  // the currentIndex watcher. Wait for that prune and its scroll compensation
-  // to settle before measuring offsetTop — scrolling against the pre-prune
-  // layout lands near the chapter tail.
+  // 当前章已在 DOM 里：先定位到章首。窗口裁剪由 currentIndex watcher 延迟
+  // 调度，之后会按保留章节做滚动补偿，不会把视口拉回章尾。
   await nextTick()
   if (typeof window !== 'undefined') {
     await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()))
@@ -2196,6 +2359,9 @@ async function rebuildContinuousAtChapter(targetIndex: number) {
   suppressContinuousScrollSyncUntil = Date.now() + 500
   suppressContinuousAutoLoadUntil = Date.now() + 500
   // 重建后落在目标章节开头, 不恢复上次位置
+  cancelPageScrollAnimation(scrollContainerRef.value)
+  clearContinuousPageHistory(scrollContainerRef.value)
+  lastContinuousPageTarget = null
   markSkipPositionRestore(targetIndex)
   await initializeContinuousChapters(targetIndex, false, true)
 }
@@ -2830,6 +2996,9 @@ function restoreReadingPositionInternal(saved: SavedReadingPosition | null, fina
     scheduleRestoreStabilization(saved)
   }
   suppressPositionSaveUntil = Date.now() + 400
+  // 刚恢复到的位置页底可能又压到半行；这里立刻按新位置重算裁剪，
+  // 否则首屏/切章后会先露出半行，翻一次页才被裁掉，看起来像"回去少一行"。
+  updateReaderPageBottomClip(container)
   debugPositionLog('restored vertical position', {
     saved,
     targetTop,
@@ -2939,17 +3108,135 @@ function handleManualReadingInput() {
   markManualReadingInput()
 }
 
-/** 翻页步长: 按正文行高取整, 翻页后视口顶部落在行首。
- *  原先固定用视口高度的 0.88/0.8, 每页都会把上一页末尾几行重复显示一遍。
- *  滚动模式下「下一页」即整页滚动 —— 不再有半页动作。 */
-function getPageStep(container: HTMLElement) {
-  return getReaderPageStep(container.clientHeight, config.value.fontSize * config.value.lineHeight)
+function clearReaderPageBottomClip(cancelAnimation = false) {
+  readerPageClipToken += 1
+  // 只有排版/正文真的重建时才作废在途补间：连续阅读跨章时 store.currentIndex
+  // 会随滚动变化，但 DOM 和视口都没变，补间必须继续跑完，否则每次跨章只挪
+  // 一小段，表现为卡在两章之间。
+  if (cancelAnimation) {
+    cancelPageScrollAnimation(scrollContainerRef.value)
+    // 跳章/排版变了，旧页起点历史也不再可信。
+    clearContinuousPageHistory(scrollContainerRef.value)
+    lastContinuousPageTarget = null
+  }
+  applyReaderPageBottomClip(scrollContainerRef.value, 0)
 }
 
-/** 按「动画时长」设置滚动: 0 为瞬时, 其余走补间。
- *  容器 CSS scroll-behavior 已改为 auto, 平滑只能由此处显式提供。 */
-function scrollPageBy(container: HTMLElement, delta: number) {
-  animatePageScrollBy(container, delta, config.value.animateDuration)
+/** 页底裁剪高度写到滚动容器上；0 表示当前页底正好落在行边界。
+ *  用 CSS 变量而不是 Vue ref，避免翻页时每帧触发组件重渲染。 */
+function applyReaderPageBottomClip(container: HTMLElement | null | undefined, value: number) {
+  container?.style.setProperty(
+    '--reader-page-bottom-clip',
+    value > 0.5 ? `${Math.round(value * 10) / 10}px` : '0px',
+  )
+}
+
+/** 计算正文区上下留白，使可视正文高度成为行高的整数倍。
+ *
+ *  为什么需要：视口高度通常不是行高的整数倍，页顶对齐行首时页底必然余一小截，
+ *  反之亦然。把余量平均分到上下，页顶页底就能同时落在整行边界，不再需要遮罩。
+ */
+function updateReaderLineInset() {
+  const container = scrollContainerRef.value
+  const lineHeight = config.value.fontSize * config.value.lineHeight
+  if (!container || !Number.isFinite(lineHeight) || lineHeight <= 0) {
+    readerLineInset.value = 0
+    return
+  }
+  const height = container.clientHeight
+  if (height <= 0) {
+    readerLineInset.value = 0
+    return
+  }
+  const usable = Math.floor(height / lineHeight) * lineHeight
+  readerLineInset.value = Math.max(0, (height - usable) / 2)
+}
+
+/** 按真实行盒算出页底被切断的半行高度，写进遮罩。 */
+function updateReaderPageBottomClip(container: HTMLElement | null | undefined) {
+  if (!container) return
+  if (isHorizontalPageMode.value) {
+    applyReaderPageBottomClip(container, 0)
+    return
+  }
+  applyReaderPageBottomClip(container, getReaderPageBottomClip(container))
+}
+
+let readerPageClipRaf: number | null = null
+/** 自由滚动时把遮罩更新节流到每帧一次，避免逐像素重排。 */
+function scheduleReaderPageBottomClipUpdate() {
+  if (readerPageClipRaf !== null) return
+  readerPageClipRaf = requestAnimationFrame(() => {
+    readerPageClipRaf = null
+    if (!scrollContainerRef.value || isPageScrollAnimating(scrollContainerRef.value)) return
+    updateReaderPageBottomClip(scrollContainerRef.value)
+  })
+}
+
+/** 连续阅读里当前位置是否仍属于同一次翻页序列：补间还在跑，或刚落在本命令的
+ *  目标上（浏览器会把 scrollTop 取整）。是的话页起点历史继续有效；手动滚动、
+ *  自动阅读、跳章后位置已经脱离，历史作废，向上翻改走行盒反推。 */
+function shouldKeepContinuousPageHistory(container: HTMLElement | null | undefined): boolean {
+  if (!isContinuousMode.value || !container) return false
+  if (isPageScrollAnimating(container)) return true
+  return lastContinuousPageTarget !== null
+    && Math.abs(container.scrollTop - lastContinuousPageTarget) <= 2
+}
+
+/** 纵向整页翻页：目标位置来自真实行盒，不再按字号推算。 */
+function scrollPageToDirection(
+  container: HTMLElement,
+  direction: 'forward' | 'backward',
+) {
+  const token = ++readerPageClipToken
+  // 快速连按时补间还在途中，不能拿 current scrollTop（那是动画中间值，会把按键
+  // 吞掉或落回上一页）。animatePageScrollTo 会记录本次补间的最终页起点，直接用它；
+  // 补间结束/被取消后它自动失效，此时 scrollTop 就是用户真实停留的位置
+  // （手动滚动、自动阅读、朗读跳段都会 cancel 这个补间）。
+  const fromScrollTop = getPageScrollAnimationTarget(container) ?? container.scrollTop
+  // 连续阅读是多章拼成的长流，页高不固定：按真实行盒取"页底第一条没完整
+  // 显示的行"，把它的整行留给下一页；开启「保留上一页末行」时下一页页顶
+  // 退到上一条完整行，重复最后一行。分页阅读仍走整章页起点序列，两者都用
+  // fromScrollTop（而不是 container.scrollTop）：补间途中连按时，后者是动画
+  // 中间值，会把按键吞掉或落回上一页。
+  const target = isContinuousMode.value
+    ? findContinuousPageTarget(container, direction, fromScrollTop, config.value.keepPreviousPageLastLine)
+    : findReaderPageTargetFrom(container, fromScrollTop, direction, config.value.keepPreviousPageLastLine)
+  if (target === null) {
+    // 已到本章最后一页/第一页。旧页起点历史跨到新章后不再可信。
+    if (isContinuousMode.value) {
+      clearContinuousPageHistory(container)
+      lastContinuousPageTarget = null
+    }
+    // 先把仍在途的补间走完再跨章，否则换章时容器停在半路，位置恢复会把用户放回错误的一页。
+    const activeTarget = getPageScrollAnimationTarget(container)
+    if (activeTarget !== null) {
+      // 补间仍在跑：保持原终点，等它结束再跨章。
+      animatePageScrollTo(container, activeTarget, config.value.animateDuration, () => {
+        if (token !== readerPageClipToken) return
+        if (direction === 'forward') void nextChapter()
+        else void prevChapter()
+      }, undefined, true)
+      return
+    }
+    if (direction === 'forward') void nextChapter()
+    else void prevChapter()
+    return
+  }
+  if (isContinuousMode.value) {
+    // 记录本次命令的最终页顶；下一次向上翻优先从这里精确回退。
+    lastContinuousPageTarget = target
+  } else {
+    lastContinuousPageTarget = null
+  }
+  updateReaderPageBottomClip(container)
+  animatePageScrollTo(container, target, config.value.animateDuration, () => {
+    if (token !== readerPageClipToken) return
+    updateReaderPageBottomClip(container)
+  }, () => {
+    if (token !== readerPageClipToken) return
+    updateReaderPageBottomClip(container)
+  }, true)
 }
 
 // Click behavior
@@ -3052,7 +3339,7 @@ async function bookmarkContextSelection() {
     return
   }
   try {
-    await store.addBookmark(scrollContainerRef.value?.scrollTop || 0)
+    await store.addBookmark()
     appStore.showToast(t('reader.currentBookmarkAdded'), 'success')
   } catch {
     appStore.showToast(t('reader.bookmarkAddFailed'), 'error')
@@ -3103,11 +3390,18 @@ function stopAutoReadingFromStatus() {
 
 async function refreshFromContextMenu() {
   closeReaderContextMenu()
+  const localTxt = isLocalTxtBook(store.book)
   try {
-    await store.refreshContent()
-    appStore.showToast(t('reader.chapterRefreshed'), 'success')
+    if (localTxt) {
+      if (await store.refreshChapters()) {
+        appStore.showToast(t('reader.localTxtRefreshed'), 'success')
+      }
+    } else {
+      await store.refreshContent()
+      appStore.showToast(t('reader.chapterRefreshed'), 'success')
+    }
   } catch (error) {
-    appStore.showToast((error as Error).message || t('common.failed'), 'error')
+    if (!localTxt) appStore.showToast((error as Error).message || t('common.failed'), 'error')
   }
 }
 
@@ -3202,7 +3496,7 @@ function runClickAreaAction(action: ClickAreaAction) {
       void nextChapter()
       return
     case 'bookmark':
-      void store.addBookmark(scrollContainerRef.value?.scrollTop || 0)
+      void store.addBookmark()
         .then(() => appStore.showToast(t('reader.currentBookmarkAdded'), 'success'))
         .catch(() => appStore.showToast(t('reader.bookmarkAddFailed'), 'error'))
       return
@@ -3247,7 +3541,6 @@ function clickZoneAction(zone: 'prev' | 'menu' | 'next') {
   }
 
   const h = container.clientHeight
-  const delta = getPageStep(container) // Page scroll amount
 
   if (config.value.clickAction === 'next') {
     pageForward()
@@ -3258,13 +3551,13 @@ function clickZoneAction(zone: 'prev' | 'menu' | 'next') {
     if (container.scrollTop + h >= container.scrollHeight - 10) {
       if (config.value.clickAction === 'auto') nextChapter()
     } else {
-      scrollPageBy(container, delta)
+      scrollPageToDirection(container, 'forward')
     }
   } else {
     if (container.scrollTop === 0) {
       if (config.value.clickAction === 'auto') prevChapter()
     } else {
-      scrollPageBy(container, -delta)
+      scrollPageToDirection(container, 'backward')
     }
   }
 }
@@ -3272,6 +3565,14 @@ function clickZoneAction(zone: 'prev' | 'menu' | 'next') {
 function handleScroll() {
   hideSelectionMenu()
   const container = scrollContainerRef.value
+  if (container) scheduleReaderPageBottomClipUpdate()
+  // 连续阅读里，只有「翻页补间还在跑」或「刚落在上一次翻页的目标上」才保留
+  // 页起点历史；手动滚轮、自动阅读、跳章后的滚动都要把历史清掉，否则向上
+  // 翻会回到一个早已离开的页顶。
+  if (container && isContinuousMode.value && !shouldKeepContinuousPageHistory(container)) {
+    clearContinuousPageHistory(container)
+    lastContinuousPageTarget = null
+  }
   if (container && isContinuousMode.value && continuousChapters.value.length) {
     if (Date.now() < suppressContinuousScrollSyncUntil) {
       scheduleSaveReadingPosition()
@@ -3641,9 +3942,13 @@ function dispatchHotkey(keyId: string | null): boolean {
     return false
   }
 
-  // 自动滚动期间的导航按键先中断翻页补间并暂停, 静止后自动恢复。
-  if (['prevPage', 'nextPage', 'chapterStart', 'chapterEnd'].includes(action)) {
+  // 自动滚动期间的导航按键先暂停, 静止后自动恢复。翻页键不能在这里 cancel：
+  // 连续按方向键时，上一次补间应继续跑，新的翻页命令从它的目标页起点接着排。
+  if (action === 'chapterStart' || action === 'chapterEnd') {
     handleManualReadingInput()
+  } else if (action === 'prevPage' || action === 'nextPage') {
+    pauseAutoScrollForManualInput()
+    markManualReadingInput()
   }
 
   return runHotkeyAction(action)
@@ -4083,10 +4388,16 @@ onMounted(async () => {
   ])
   scheduleRefreshOfflineCacheState()
   updateHorizontalMetrics()
+  updateReaderLineInset()
   await rebuildHorizontalPages()
   // 挂载期结束: 此后 resize 才允许触发重新分页。
   mounted = true
-  scrollContainerRef.value?.querySelectorAll('img').forEach(queueLoadedImagePagination)
+  scrollContainerRef.value?.querySelectorAll('img').forEach((image) => {
+    if (!isHorizontalPageMode.value) {
+      settleReaderImageLayout(image)
+    }
+    queueLoadedImagePagination(image)
+  })
   // 章节列表 watcher(2114)可能已完成初始化并应用了位置恢复; 这里只在列表
   // 尚未初始化时补一次, 否则重复初始化会把已恢复的视口拽回章节开头。
   if (isContinuousMode.value && !continuousChapters.value.length) {
@@ -4159,8 +4470,20 @@ onUnmounted(() => {
   store.readerControlsVisible = false
 })
 
+// 开关切换后页起点序列会变化，旧的分页缓存和连续阅读页起点历史都不能再用；
+// 否则下一次向上翻会退到旧规则记录的页顶，和当前页首差一行。
+watch(() => config.value.keepPreviousPageLastLine, () => {
+  const container = scrollContainerRef.value
+  clearContinuousPageHistory(container)
+  lastContinuousPageTarget = null
+  invalidateReaderPageLayoutCache(container)
+  updateReaderPageBottomClip(container)
+})
+
 watch(() => config.value.readMethod, async () => {
   clearSelectionState()
+  clearReaderPageBottomClip(true)
+  invalidateReaderPageLayoutCache(scrollContainerRef.value)
   if (isContinuousMode.value) {
     await initializeContinuousChapters(store.currentIndex, false)
   } else {
@@ -4178,6 +4501,18 @@ watch(() => config.value.readMethod, async () => {
 })
 
 watch(() => store.currentIndex, () => {
+  const container = scrollContainerRef.value
+  // 连续阅读的 currentIndex 是滚动反推出来的：跨章那一页的补间还在跑，但
+  // DOM 和视口都没重建。此时清裁剪会把补间的收尾更新作废，表现就是卡在
+  // 两章之间只挪一小段；补间结束后 handleScroll 会正常重算裁剪。
+  if (!shouldKeepContinuousPageHistory(container)) {
+    // 连续阅读的跨章是滚动反推的，不能取消补间；分页模式的换章则是真的重建，
+    // 旧补间目标已失效，照旧取消。
+    clearReaderPageBottomClip(!isContinuousMode.value)
+    clearContinuousPageHistory(container)
+    lastContinuousPageTarget = null
+  }
+  invalidateReaderPageLayoutCache(container)
   loadedReaderImageSizes.clear()
   if (!isHorizontalPageMode.value) return
   // 换章必须先置位, **不能**只靠上面那个按差值判断的 watch: 这里是"换章"这个事实的
@@ -4193,8 +4528,12 @@ watch(() => store.currentIndex, () => {
 // 按**阅读进度比例**把位置映射到新分页, 而不是一律回到第一页 —— 否则在设置里
 // 拖一下字号或页宽就会跳回本章开头, 还会把这个 0 进度写回书架。
 watch(
-  [() => config.value.fontSize, () => config.value.fontWeight, () => config.value.lineHeight, () => config.value.paragraphSpacing, () => config.value.firstLineIndent, () => config.value.pageWidth, () => config.value.pageVerticalPadding],
+  [() => config.value.fontFamily, () => config.value.fontSize, () => config.value.fontWeight, () => config.value.lineHeight, () => config.value.paragraphSpacing, () => config.value.firstLineIndent, () => config.value.pageWidth, () => config.value.pageVerticalPadding],
   () => {
+    clearReaderPageBottomClip(true)
+    invalidateReaderPageLayoutCache(scrollContainerRef.value)
+    // 字号/行高变了，行高整数倍的可视高度也要重算。
+    updateReaderLineInset()
     if (!isHorizontalPageMode.value) return
     const previousMax = Math.max(0, horizontalPages.value.length - 1)
     const progress = previousMax > 0 ? horizontalPageIndex.value / previousMax : 0
@@ -4223,6 +4562,15 @@ watch(
 // 一个字都把读者送回本章第一页是 bug。搜索引起的重分页由监听 [showSearch,
 // searchQuery, ...] 的 watch 负责(见下方), 它不动位置; 跳转落位交给 locateSearchMatch。
 watch(() => store.content, () => {
+  const container = scrollContainerRef.value
+  // 连续阅读跨章时 store.content 会切到新章正文，但连续 DOM 没重建；
+  // 在途补间还在跑，这里清裁剪会把它的收尾更新作废。
+  if (!shouldKeepContinuousPageHistory(container)) {
+    clearReaderPageBottomClip(!isContinuousMode.value)
+    clearContinuousPageHistory(container)
+    lastContinuousPageTarget = null
+  }
+  invalidateReaderPageLayoutCache(container)
   loadedReaderImageSizes.clear()
   void renderPdfPagesIfNeeded()
   if (!isHorizontalPageMode.value) return
@@ -4237,8 +4585,10 @@ watch(() => store.currentIndex, async () => {
   if (!store.isSpeaking) {
     clearReadingClass()
   }
-  if (hideReadChaptersMode.value) {
-    void pruneReadChapters(store.currentIndex)
+  if (isContinuousMode.value) {
+    // 连续阅读不再无限保留已读章节：固定窗口裁剪，避免 DOM/正文一直增长。
+    // 延迟执行以避开滚动和翻页补间，裁剪命令的滚动补偿不应和用户争夺视口。
+    scheduleContinuousPrune()
   }
   if (!isContinuousMode.value && config.value.enablePreload) {
     store.preloadAroundChapter(store.currentIndex)
@@ -4273,8 +4623,18 @@ watch(() => store.content, () => {
   if (isContinuousMode.value) {
     const current = getContinuousChapter(store.currentIndex)
     if (current) {
-      current.content = store.content
-      current.html = renderChapterHtml(store.content)
+      // 自然翻章时 store.content 就是当前章节原本的正文，重复 format 一遍
+      // 长章节会在章节边界造成一次可感知的卡顿；只有正文真变了才重渲染。
+      if (current.content !== store.content) {
+        current.content = store.content
+        current.html = renderChapterHtml(store.content)
+      }
+      void nextTick(() => {
+        scrollContainerRef.value?.querySelectorAll('img').forEach((image) => {
+          settleReaderImageLayout(image)
+          queueLoadedImagePagination(image)
+        })
+      })
     } else if (store.content) {
       void initializeContinuousChapters(store.currentIndex, false)
     }
@@ -4293,6 +4653,9 @@ watch(() => store.contentRefreshToken, async () => {
   // 原地刷新(净化规则改动等)会重建正文 DOM: PDF 的 canvas 一并重画
   void renderPdfPagesIfNeeded()
   if (!isContinuousMode.value) return
+  // DOM 重排后旧行盒/页起点都不再有效。
+  clearContinuousPageHistory(scrollContainerRef.value)
+  lastContinuousPageTarget = null
   const index = store.currentIndex
   const progress = store.chapterScrollProgress
   // 刷新期间不让 handleScroll 用重排中的 offsetTop 反推当前章。
@@ -4319,6 +4682,8 @@ watch(() => store.book?.bookUrl, (_next, previous) => {
   // 恰好进入同号章节, 残留标记会误豁免那一次本该恢复的位置。
   skipPositionRestoreIndex = null
   clearPendingPrevChapterLanding()
+  clearContinuousPageHistory(scrollContainerRef.value)
+  lastContinuousPageTarget = null
   // PDF 文档按 bookUrl 常驻内存, 换书时释放上一本, 否则整本 PDF 一直占着。
   if (previous) void releasePdfBook(previous)
   loadSavedReadingPosition()
@@ -4403,6 +4768,9 @@ watch(
   position: relative;
   overflow: hidden;
   isolation: isolate;
+  /* 阅读页本身完全透明：背景图与主题色由 App 外壳整窗统一铺，
+   * 标题栏也透出同一层，图片才能连续不被分割。 */
+  background: transparent;
   transition: background 0.3s, color 0.3s;
   padding-top: var(--safe-area-top);
   box-sizing: border-box;
@@ -4416,9 +4784,9 @@ watch(
 
 .auto-reading-status {
   position: absolute;
-  top: 12px;
-  right: 48px;
-  z-index: 18;
+  right: calc(24px + var(--safe-area-right));
+  bottom: calc(16px + var(--safe-area-bottom));
+  z-index: 31;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -4432,6 +4800,11 @@ watch(
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
   backdrop-filter: blur(18px) saturate(120%);
   -webkit-backdrop-filter: blur(18px) saturate(120%);
+  transition: bottom 0.2s ease;
+}
+
+.auto-reading-status.controls-open {
+  bottom: calc(78px + var(--safe-area-bottom));
 }
 
 .auto-reading-indicator {
@@ -4502,10 +4875,16 @@ watch(
   -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
   -ms-overflow-style: none;
-  z-index: 1;
+  z-index: 2;
+  /* 页底裁到整行边界：被切断的半行不绘制，露出的是外壳背景层。
+     clip-path 的裁剪框是 border box 坐标系，不随 scrollTop 移动。 */
+  clip-path: inset(0 0 var(--reader-page-bottom-clip, 0px) 0);
 }
 
+/* 左右分页是"一屏一页"的分页快照，页内内容按测量切好，不存在被页底切断的行，
+   所以关掉纵向的页底裁剪。 */
 .reader-scroll-container.horizontal-page-mode {
+  clip-path: none;
   overflow-x: hidden;
   overflow-y: hidden;
   touch-action: pan-y pinch-zoom;
@@ -4712,7 +5091,9 @@ watch(
 
 .continuous-reading {
   margin: 0 auto;
-  padding: 32px 0 80px;
+  /* 上下各加一份行高对齐留白：让可视正文高度成为行高整数倍，
+     页顶页底才能同时落在整行边界。 */
+  padding: calc(32px + var(--reader-line-inset, 0px)) 0 calc(80px + var(--reader-line-inset, 0px));
 }
 
 .continuous-chapter {
@@ -4878,9 +5259,61 @@ watch(
   margin-bottom: 0 !important;
 }
 
-:deep(.chapter-text p.reading) {
+/* 本地 EPUB 的段落间距。
+ *
+ * 原书样式在导入时已被作用域化成 `.epub-chapter-content ...` 并注入 head, 它的
+ * `p { margin: ... }` 会盖掉阅读器的默认值。用户设置必须显式压过原书 —— 参考
+ * 手机端 EpubDirectDocumentBuilder 注入的
+ *   :where(p){margin-top:0;margin-bottom:<paragraphSpacing>}
+ * 这里用带容器的一条把特异性提到 (0,3,1), 高于常见的原书 p 规则。
+ *
+ * 值取模板写在 `.chapter-text` 上的 `--p-spacing`(em): 改设置时 CSS 变量即时
+ * 生效。不能像书源那样在 formatChapterHtml 里写内联 margin —— EPUB 分支的
+ * formattedContent 不读 paragraphSpacing, 纵向模式要等换章才会重算。
+ *
+ * 左右分页会把 `.epub-chapter-content` 容器展开, 这条规则随之失效; 分页端
+ * 在 buildHorizontalBlocks 里给每个 p 写内联 margin(测量容器不在 scoped 作用域
+ * 内, 必须和实际页面用同一份几何)。 */
+:deep(.chapter-text .epub-chapter-content p) {
+  margin-top: 0;
+  margin-bottom: var(--p-spacing);
+}
+
+/* 本地 EPUB 的段落行高。
+ *
+ * 原书常把 line-height 写在 `.epub-chapter-content` 容器或 `p`/`div` 的类上
+ * (例如 130%、1.7), 它们会盖掉从 `.chapter-content` 继承下来的阅读器行高,
+ * 表现为"某些 EPUB 的段落行高设置无效"。
+ *
+ * 容器恢复成用户行高, 让标题和其他内容使用阅读器设置; 正文段落由
+ * applyEpubFirstLineIndent 打上 `reader-prose-line-height` 类后也使用同一个
+ * CSS 变量。只标记有文字的正文块, 不碰图片容器 —— 有些 EPUB 用
+ * `div{line-height:0}` 消除图片底部的行盒空隙。
+ *
+ * 变量写在 `.chapter-text` 上(见模板), 改行高时不需要重算章节 HTML; 左右分页
+ * 会把容器展开, 且测量容器不在 scoped 作用域里, CSS 规则/变量在测量端可能
+ * 不生效; buildHorizontalBlocks 会再给正文块写内联 line-height, 保证测量与
+ * 实际页一致。 */
+:deep(.chapter-text .epub-chapter-content) {
+  line-height: var(--reader-line-height, inherit) !important;
+}
+
+:deep(.chapter-text .epub-chapter-content .reader-prose-line-height) {
+  line-height: var(--reader-line-height, inherit) !important;
+}
+
+:deep(.chapter-text .reading) {
   background: rgba(201, 127, 58, 0.12);
   border-radius: 10px;
+  box-shadow: inset 0 0 0 1px rgba(201, 127, 58, 0.18);
+}
+
+/* 章名也在朗读队列里（第 0 段），高亮落在 `.chapter-title` 上。
+   不加内边距，避免高亮出现和消失时标题高度变化带动正文跳动。 */
+:deep(.chapter-title.reading),
+:deep(.horizontal-flow-title.reading) {
+  border-radius: 10px;
+  background: rgba(201, 127, 58, 0.12);
   box-shadow: inset 0 0 0 1px rgba(201, 127, 58, 0.18);
 }
 
@@ -4892,14 +5325,21 @@ watch(
  *     只限宽不限高时, 浏览器会把**属性里的绝对高度**当最终高度: 一张
  *     1024x576 的图在 380px 宽的列里会被拉成 380x576, 严重变形。
  *
- * 加上 `height: auto` 后宽高比才交给浏览器按属性推导, 于是:
- *  - 图片加载**前**就能按真实比例占住位置(不再从 0 高度开始);
- *  - 加载**后**高度不变, 下方正文不会突然上移/下移。
- * 这正是 issue #21「带图章节排版有延迟/跳动」的成因 —— 用户的 GIF 里
- * 图片区域从空白变成图片的同时, 其下内容整体位移三百多像素。 */
+ * 加上 `height: auto` 后宽高比才交给浏览器按属性推导; 两个属性都可信时,
+ * 图片加载前后可以按真实比例占位, 这正是 issue #21 所依赖的路径。 */
 :deep(.chapter-text img) {
   max-width: 100%;
   height: auto;
+}
+
+/* 未知尺寸的正文图片在解码前没有可靠高度。不要用固定宽高比硬撑, 否则在线漫画的
+   整页长图会被压成 16:9 横带; 留一块浅色底板表示正在加载即可。 */
+:deep(.chapter-text img.reader-image-pending) {
+  display: block;
+  min-height: clamp(80px, 18vh, 160px);
+  height: auto !important;
+  aspect-ratio: auto !important;
+  background: color-mix(in srgb, currentColor 8%, transparent);
 }
 
 /* 本地 EPUB: 正文排版以原书 CSS 为准(原书规则随章节内联, 在 DOM 中位于本组件
@@ -4913,9 +5353,16 @@ watch(
 :deep(.chapter-text font),
 :deep(.chapter-text big),
 :deep(.chapter-text small),
-:deep(.chapter-text [style*="font-size"]),
-:deep(.chapter-text [style*="font-family"]),
-:deep(.chapter-text [style*="line-height"]) {
+:deep(.chapter-text [style*="font-size"]:not(.reader-prose-line-height)),
+:deep(.chapter-text [style*="font-family"]:not(.reader-prose-line-height)) {
+  font-size: inherit !important;
+  font-family: inherit !important;
+}
+
+/* 清除原书内联行高, 但正文块自己会用内联 --reader-line-height 行高;
+   不能因为这一条 inline 的 line-height 就把它身上的字号/字体也一并重置
+   —— 遮天这类书会给 p 写 85%/75% 的字号。 */
+:deep(.chapter-text [style*="line-height"]:not(.reader-prose-line-height)) {
   font-size: inherit !important;
   font-family: inherit !important;
   line-height: inherit !important;
@@ -4933,7 +5380,9 @@ watch(
   background: transparent !important;
 }
 
-:deep(.chapter-text p.reader-indent) {
+/* 书源正文的段首缩进。类只打在 <p> 和 div/section 叶级段落上(见
+ * applyParagraphSpacingToLeafBlocks), 不限定标签, div 分段的书源才能同样缩进。 */
+:deep(.chapter-text .reader-indent) {
   text-indent: 2em !important;
 }
 
@@ -4953,8 +5402,11 @@ watch(
   text-indent: 0;
 }
 
-/* 用户关闭「首行缩进」时, 连同原书的缩进一起压掉(明确要求, 优先于原书)。 */
-:deep(.epub-chapter-content.reader-no-indent p) {
+/* 用户关闭「首行缩进」时, 连同原书的缩进一起压掉(明确要求, 优先于原书)。
+ * div/section 等叶级段落也要覆盖 —— 只清 p 的话, 出版社把 text-indent 写在
+ * .block/.para 这类 div 上的 EPUB 关掉开关后仍然会缩进。 */
+:deep(.epub-chapter-content.reader-no-indent p),
+:deep(.epub-chapter-content.reader-no-indent :is(div, section, article, blockquote, center)) {
   text-indent: 0 !important;
 }
 
@@ -5238,9 +5690,13 @@ watch(
 
 @media (max-width: 768px) {
   .auto-reading-status {
-    top: 8px;
-    right: 10px;
+    right: calc(10px + var(--safe-area-right));
+    bottom: calc(8px + var(--safe-area-bottom));
     max-width: calc(100% - 20px);
+  }
+
+  .auto-reading-status.controls-open {
+    bottom: calc(68px + var(--safe-area-bottom));
   }
 
   .reader-scroll-container.horizontal-page-mode {

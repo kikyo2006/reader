@@ -11,6 +11,7 @@ import {
   type ContentLoadStage,
 } from '../api/bookshelf'
 import { syncLegadoBookProgress, uploadLegadoBookProgress } from '../api/webdav'
+import { getBookmarks, saveBookmark } from '../api/bookmark'
 import { requestOpenAISpeechAudio } from '../utils/openaiSpeech'
 
 vi.mock('../api/bookshelf', () => ({
@@ -127,6 +128,24 @@ describe('reader local txt chapters', () => {
 
     // 卷标题章正文天然为空，必须原样返回空串交给渲染层画标题页，
     // 而不是抛「书源正文解析为空」（issue #33）。
+    await expect(readerStore.fetchChapterContent(0)).resolves.toBe('')
+  })
+
+  it('allows an empty non-volume local txt chapter', async () => {
+    const appStore = useAppStore()
+    const readerStore = useReaderStore()
+    appStore.setOnlineStatus(false)
+    readerStore.book = {
+      name: '本地书',
+      author: '本地导入',
+      origin: 'local-txt',
+      bookUrl: 'local-txt:abc123',
+    }
+    readerStore.chapters = [
+      { title: '第一章 重生', url: 'local-txt:abc123#0', index: 0 },
+    ]
+    vi.mocked(getBookContent).mockResolvedValue('')
+
     await expect(readerStore.fetchChapterContent(0)).resolves.toBe('')
   })
 
@@ -1728,6 +1747,27 @@ describe('reader hotkeys', () => {
     expect(readerStore.hotkeyBindings.Escape).toEqual(['back'])
     expect(readerStore.hotkeyBindings.F11).toEqual(['fullscreen'])
   })
+
+  it('locks Esc to 返回 while still letting 返回 live on another key', () => {
+    const readerStore = useReaderStore()
+
+    // Esc 本身不可改: 换动作、解绑都会被拉回固定值。
+    readerStore.setHotkeyBinding('Escape', ['catalog'])
+    expect(readerStore.hotkeyBindings.Escape).toEqual(['back'])
+
+    readerStore.unbindHotkeyKey('Escape', 'back')
+    expect(readerStore.hotkeyBindings.Escape).toEqual(['back'])
+
+    // 「返回」是普通功能, 仍可额外绑到别的键, 也可以再摘掉。
+    readerStore.bindHotkeyKey('F2', 'back')
+    expect(readerStore.hotkeyBindings.F2).toEqual(['back'])
+
+    readerStore.unbindHotkeyKey('F2', 'back')
+    expect(readerStore.hotkeyBindings.F2).toEqual([])
+
+    // 固定键没被真正改动, 摘掉自建键后应回到完全默认。
+    expect(readerStore.hotkeysAreDefault).toBe(true)
+  })
 })
 
 describe('reader config storage hardening', () => {
@@ -2375,5 +2415,74 @@ describe('reader switching book source', () => {
     // 没换成：面板还开着，用户可以继续挑别的源。
     expect(readerStore.activePanel).toBe('source')
     expect(appStore.toasts.some((toast) => toast.message.includes('切换失败'))).toBe(true)
+  })
+})
+
+describe('reader bookmark position', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    const storage = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: vi.fn((key: string) => storage.get(key) ?? null),
+      setItem: vi.fn((key: string, value: string) => storage.set(key, value)),
+      removeItem: vi.fn((key: string) => storage.delete(key)),
+      clear: vi.fn(() => storage.clear()),
+    })
+    vi.stubGlobal('window', {
+      setTimeout: (handler: () => void, ms?: number) => setTimeout(handler, ms),
+      clearTimeout: (id: number) => clearTimeout(id),
+    })
+    vi.mocked(saveBookmark).mockReset()
+    vi.mocked(saveBookmark).mockResolvedValue('')
+    vi.mocked(getBookmarks).mockReset()
+    vi.mocked(getBookmarks).mockResolvedValue([])
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('stores the bookmark position as a 0..10000 ratio instead of a pixel offset', async () => {
+    const readerStore = useReaderStore()
+    readerStore.book = {
+      name: '测试书籍',
+      author: '测试作者',
+      origin: 'test-source',
+      bookUrl: 'https://example.test/book',
+    }
+    readerStore.chapters = [{ title: '第一章', url: 'chapter-0', index: 0 }]
+    readerStore.content = '<p>正文内容</p>'
+    readerStore.setChapterScrollProgress(0.42345)
+
+    // 落库位置必须是 0..10000 的整数比例：像素既会带小数（i32 反序列化失败，
+    // 用户看到「加入书签失败」），打开书签时也会被当成 `像素 / 10000` 而跳偏。
+    await readerStore.addBookmark()
+
+    expect(vi.mocked(saveBookmark)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(saveBookmark).mock.calls[0][0]).toMatchObject({
+      chapterPos: 4235,
+      chapterIndex: 0,
+      chapterName: '第一章',
+    })
+  })
+
+  it('keeps the selected text when a selection bookmark is added', async () => {
+    const readerStore = useReaderStore()
+    readerStore.book = {
+      name: '测试书籍',
+      author: '测试作者',
+      origin: 'test-source',
+      bookUrl: 'https://example.test/book',
+    }
+    readerStore.chapters = [{ title: '第一章', url: 'chapter-0', index: 0 }]
+    readerStore.content = '<p>正文内容</p>'
+    readerStore.setChapterScrollProgress(0.5)
+
+    await readerStore.addBookmark('选中的句子')
+
+    expect(vi.mocked(saveBookmark).mock.calls[0][0]).toMatchObject({
+      chapterPos: 5000,
+      bookText: '选中的句子',
+    })
   })
 })

@@ -75,8 +75,15 @@
                   type="button"
                   @click="selectBook(item.bookUrl)"
                 >
-                  <img v-if="coverOf(item)" class="cl-cover" :src="coverOf(item)" alt="" loading="lazy" />
-                  <span v-else class="cl-cover cl-cover-empty">{{ item.name.slice(0, 1) }}</span>
+                  <span class="cl-cover">
+                    <BookCover
+                      :name="item.name"
+                      :author="item.author"
+                      :cover-url="item.coverUrl"
+                      :origin="item.origin"
+                      variant="mini"
+                    />
+                  </span>
                   <span class="cl-book-main">
                     <span class="cl-book-top">
                       <span class="cl-book-name">{{ item.name }}</span>
@@ -110,8 +117,15 @@
 
               <template v-if="selected">
                 <div class="cl-book-head">
-                  <img v-if="coverOf(selected)" class="cl-detail-cover" :src="coverOf(selected)" alt="" />
-                  <span v-else class="cl-detail-cover cl-cover-empty">{{ selected.name.slice(0, 1) }}</span>
+                  <span class="cl-cover cl-detail-cover">
+                    <BookCover
+                      :name="selected.name"
+                      :author="selected.author"
+                      :cover-url="selected.coverUrl"
+                      :origin="selected.origin"
+                      variant="detail"
+                    />
+                  </span>
                   <div class="cl-book-head-text">
                     <h3>{{ selected.name }}</h3>
                     <p>
@@ -296,7 +310,9 @@ import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { useAppStore } from '../stores/app'
 import { t } from '../i18n'
 import { localizeErrorMessage } from '../i18n/backendErrors'
-import { deleteBookCache, getCoverUrl } from '../api/bookshelf'
+import { useBookshelfStore } from '../stores/bookshelf'
+import { deleteBookCache } from '../api/bookshelf'
+import BookCover from './BookCover.vue'
 import { cacheBookSSE, cancelCacheBook, getCacheManifest, getCacheOverview } from '../api/cache'
 import type { CacheBookOverview, CacheChapterEntry, CacheFailedEntry, CacheManifest } from '../types'
 import type { SseLike } from '../api/sse'
@@ -305,6 +321,7 @@ const props = defineProps<{ modelValue: boolean }>()
 const emit = defineEmits<{ 'update:modelValue': [value: boolean] }>()
 
 const appStore = useAppStore()
+const shelfStore = useBookshelfStore()
 
 type FilterKey = 'all' | 'active' | 'working' | 'done'
 type SortKey = 'smart' | 'recent' | 'missing' | 'name' | 'shelf'
@@ -352,6 +369,7 @@ const overwriteCached = ref(false)
 const manifest = ref<CacheManifest | null>(null)
 const manifestLoading = ref(false)
 let manifestToken = 0
+let cacheOverviewToken = 0
 
 const chapterTab = ref<ChapterTab>('missing')
 const chapterQuery = ref('')
@@ -499,10 +517,6 @@ function chipClass(book: CacheBookOverview) {
   return 'is-idle'
 }
 
-function coverOf(book: CacheBookOverview) {
-  return book.coverUrl ? getCoverUrl(book.coverUrl, book.origin) : ''
-}
-
 function formatSize(bytes: number) {
   if (!bytes) return '0 B'
   const units = ['B', 'KB', 'MB', 'GB']
@@ -582,14 +596,19 @@ function close() {
 }
 
 async function refreshData(showSpinner = false) {
+  const token = ++cacheOverviewToken
   if (showSpinner) loading.value = true
   try {
     const list = await getCacheOverview()
+    if (token !== cacheOverviewToken) return
     mergeOverview(list)
+    shelfStore.setCachedChapterCounts(new Map(
+      list.map((book) => [book.bookUrl, Math.min(book.cachedChapterCount, book.totalChapterCount)]),
+    ))
   } catch {
     appStore.showToast(t('cacheModal.overviewLoadFailed'), 'error')
   } finally {
-    loading.value = false
+    if (token === cacheOverviewToken) loading.value = false
   }
 }
 
@@ -857,6 +876,22 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+.cl-layer {
+  --cl-surface: var(--color-bg-elevated);
+  --cl-panel: color-mix(in srgb, var(--color-bg) 62%, var(--color-bg-elevated));
+  --cl-control: color-mix(in srgb, var(--color-bg) 42%, var(--color-bg-elevated));
+  --cl-control-subtle: color-mix(in srgb, var(--color-bg) 22%, var(--color-bg-elevated));
+  --cl-divider: color-mix(in srgb, var(--color-border-light) 76%, transparent);
+}
+
+[data-theme='dark'] .cl-layer {
+  --cl-surface: var(--color-bg-elevated);
+  --cl-panel: var(--color-bg-sunken);
+  --cl-control: var(--color-bg-elevated);
+  --cl-control-subtle: var(--color-bg-elevated);
+  --cl-divider: var(--color-border-light);
+}
+
 .cl-overlay {
   position: fixed;
   inset: 0;
@@ -881,9 +916,9 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border: 1px solid var(--color-border-light);
+  border: 1px solid var(--cl-divider);
   border-radius: 18px;
-  background: var(--color-bg-elevated);
+  background: var(--cl-surface);
   box-shadow: var(--shadow-xl);
 }
 
@@ -893,7 +928,7 @@ onUnmounted(() => {
   justify-content: space-between;
   gap: 16px;
   padding: 20px 22px 16px;
-  border-bottom: 1px solid var(--color-border-light);
+  border-bottom: 1px solid var(--cl-divider);
 }
 
 .cl-head h2 {
@@ -953,14 +988,15 @@ onUnmounted(() => {
   min-height: 0;
   display: grid;
   grid-template-columns: 360px minmax(0, 1fr);
+  background: var(--cl-surface);
 }
 
 .cl-side {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  border-right: 1px solid var(--color-border-light);
-  background: var(--color-bg-sunken);
+  border-right: 1px solid var(--cl-divider);
+  background: var(--cl-panel);
 }
 
 .cl-search {
@@ -982,9 +1018,9 @@ onUnmounted(() => {
   width: 100%;
   height: 34px;
   padding: 0 12px 0 34px;
-  border: 1px solid var(--color-border-light);
+  border: 1px solid var(--cl-divider);
   border-radius: 9px;
-  background: var(--color-bg-elevated);
+  background: var(--cl-control);
   color: var(--color-text);
   font-size: 13px;
   outline: none;
@@ -1019,9 +1055,9 @@ onUnmounted(() => {
   gap: 5px;
   height: 27px;
   padding: 0 10px;
-  border: 1px solid var(--color-border-light);
+  border: 1px solid var(--cl-divider);
   border-radius: 999px;
-  background: transparent;
+  background: var(--cl-control-subtle);
   color: var(--color-text-secondary);
   font-size: 12px;
   cursor: pointer;
@@ -1066,9 +1102,9 @@ onUnmounted(() => {
   flex: 1;
   height: 28px;
   padding: 0 8px;
-  border: 1px solid var(--color-border-light);
+  border: 1px solid var(--cl-divider);
   border-radius: 7px;
-  background: var(--color-bg-elevated);
+  background: var(--cl-control);
   color: var(--color-text-secondary);
   font-size: 12px;
   outline: none;
@@ -1106,19 +1142,13 @@ onUnmounted(() => {
 }
 
 .cl-cover {
+  display: block;
   flex: 0 0 auto;
   width: 44px;
   height: 60px;
   border-radius: 6px;
-  object-fit: cover;
+  overflow: hidden;
   background: var(--color-bg-active);
-}
-
-.cl-cover-empty {
-  display: grid;
-  place-items: center;
-  font-size: 16px;
-  color: var(--color-text-tertiary);
 }
 
 .cl-book-main {
@@ -1207,7 +1237,7 @@ onUnmounted(() => {
   height: 3px;
   margin-top: 2px;
   border-radius: 999px;
-  background: var(--color-border-light);
+  background: var(--cl-divider);
   overflow: hidden;
 }
 
@@ -1307,11 +1337,12 @@ onUnmounted(() => {
 }
 
 .cl-detail-cover {
+  display: block;
   flex: 0 0 auto;
   width: 54px;
   height: 74px;
   border-radius: 7px;
-  object-fit: cover;
+  overflow: hidden;
   background: var(--color-bg-active);
 }
 
@@ -1345,9 +1376,9 @@ onUnmounted(() => {
   flex-direction: column;
   gap: 10px;
   padding: 16px 18px;
-  border: 1px solid var(--color-border-light);
+  border: 1px solid var(--cl-divider);
   border-radius: 13px;
-  background: var(--color-bg-sunken);
+  background: var(--cl-control);
 }
 
 .cl-hero {
@@ -1396,7 +1427,7 @@ onUnmounted(() => {
   display: flex;
   height: 7px;
   border-radius: 999px;
-  background: var(--color-border-light);
+  background: var(--cl-divider);
   overflow: hidden;
 }
 
@@ -1516,7 +1547,7 @@ onUnmounted(() => {
   gap: 2px;
   padding: 3px;
   border-radius: 9px;
-  background: var(--color-bg-sunken);
+  background: var(--cl-control-subtle);
 }
 
 .cl-chapter-tabs button {
@@ -1536,7 +1567,7 @@ onUnmounted(() => {
 }
 
 .cl-chapter-tabs button.active {
-  background: var(--color-bg-elevated);
+  background: var(--cl-control);
   color: var(--color-text);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
@@ -1563,9 +1594,9 @@ onUnmounted(() => {
   width: 100%;
   height: 30px;
   padding: 0 10px 0 30px;
-  border: 1px solid var(--color-border-light);
+  border: 1px solid var(--cl-divider);
   border-radius: 8px;
-  background: var(--color-bg-sunken);
+  background: var(--cl-control);
   color: var(--color-text);
   font-size: 12px;
 }
@@ -1576,9 +1607,9 @@ onUnmounted(() => {
   align-items: center;
   gap: 6px 8px;
   padding: 8px 10px;
-  border: 1px solid var(--color-border-light);
+  border: 1px solid var(--cl-divider);
   border-radius: 9px;
-  background: var(--color-bg-sunken);
+  background: var(--cl-control);
 }
 
 .cl-chapter-links {
@@ -1608,8 +1639,9 @@ onUnmounted(() => {
   flex-direction: column;
   max-height: 320px;
   overflow-y: auto;
-  border: 1px solid var(--color-border-light);
+  border: 1px solid var(--cl-divider);
   border-radius: 10px;
+  background: var(--cl-control);
 }
 
 .cl-chapter-row {
@@ -1622,7 +1654,7 @@ onUnmounted(() => {
 }
 
 .cl-chapter-row + .cl-chapter-row {
-  border-top: 1px solid var(--color-border-light);
+  border-top: 1px solid var(--cl-divider);
 }
 
 .cl-chapter-row:hover {
@@ -1694,7 +1726,7 @@ onUnmounted(() => {
 }
 
 .cl-fail-row + .cl-fail-row {
-  border-top: 1px solid var(--color-border-light);
+  border-top: 1px solid var(--cl-divider);
 }
 
 .cl-fail-main {
@@ -1731,7 +1763,7 @@ onUnmounted(() => {
   flex: 0 0 auto;
   height: 24px;
   padding: 0 8px;
-  border: 1px solid var(--color-border-light);
+  border: 1px solid var(--cl-divider);
   border-radius: 6px;
   background: transparent;
   color: var(--color-text-secondary);
@@ -1758,8 +1790,8 @@ onUnmounted(() => {
   gap: 8px;
   margin: auto -22px -20px;
   padding: 12px 22px 16px;
-  border-top: 1px solid var(--color-border-light);
-  background: var(--color-bg-elevated);
+  border-top: 1px solid var(--cl-divider);
+  background: var(--cl-surface);
 }
 
 .cl-split {
@@ -1891,7 +1923,7 @@ onUnmounted(() => {
   width: 44px;
   height: 44px;
   border-radius: 50%;
-  background: var(--color-bg-sunken);
+  background: var(--cl-control-subtle);
   color: var(--color-text-tertiary);
 }
 

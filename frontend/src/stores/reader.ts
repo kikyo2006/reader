@@ -22,7 +22,8 @@ import {
 import { applyReplaceRulesInSandbox, getReplaceRules, type SandboxReplaceRuleStep } from '../api/replaceRule'
 import type { Book, BookChapter, Bookmark, ReplaceRule } from '../types'
 import { readHistoryStorageKey } from '../utils/readHistory'
-import { isLocalBook } from '../utils/localBook'
+import { isLocalBook, isLocalTxtBook } from '../utils/localBook'
+import { rebuildLocalTxtTocs } from '../api/txtTocRule'
 import { PDF_PAGE_ATTR } from '../utils/pdfPages'
 import { saveRecentReadBook } from '../utils/recentBooks'
 import {
@@ -90,6 +91,8 @@ const READER_BACKGROUND_IMAGE_KEY = 'reader-background-image'
 /** 阅读页专属背景图: 与桌面背景图分开, 互不覆盖。 */
 const READER_PAGE_BACKGROUND_IMAGE_KEY = 'reader-page-background-image'
 const SERVER_PROGRESS_SCALE = 10000
+/** 书签章内位置的比例刻度：0..10000，与 Legado 书签及 `normalizeBookmarkPosition` 一致。 */
+const BOOKMARK_POSITION_SCALE = 10000
 // 目录自动检查: 打开书后台静默检查的节流间隔 / 读到末章再翻页触发的检查节流间隔
 const TOC_OPEN_CHECK_INTERVAL_MS = 30 * 60 * 1000
 export const TOC_END_CHECK_INTERVAL_MS = 60 * 1000
@@ -141,6 +144,8 @@ export interface ReadConfig {
   pageVerticalPadding: number
   readMethod: '上下滑动' | '左右翻页' | '上下滚动' | '上下滚动2'
   animateDuration: number
+  /** 向下翻页时页首重复上一页最后一行；连续阅读与单章纵向翻页生效。 */
+  keepPreviousPageLastLine: boolean
   /** 自动阅读滚动速度, 像素/秒。 */
   autoScrollSpeed: number
   clickAction: 'next' | 'auto' | 'none'
@@ -201,6 +206,7 @@ const defaultConfig: ReadConfig = {
   pageVerticalPadding: 24,
   readMethod: '上下滑动',
   animateDuration: 300,
+  keepPreviousPageLastLine: false,
   autoScrollSpeed: 30,
   clickAction: 'auto',
   // 两套默认都是「默认三分区」：老用户升级后手感不变。
@@ -303,6 +309,9 @@ function loadConfig(): ReadConfig {
               Math.max(0, Math.round(savedConfig.pageVerticalPadding)),
             )
           : defaultConfig.pageVerticalPadding,
+        keepPreviousPageLastLine: typeof savedConfig.keepPreviousPageLastLine === 'boolean'
+          ? savedConfig.keepPreviousPageLastLine
+          : defaultConfig.keepPreviousPageLastLine,
         autoScrollSpeed: typeof savedConfig.autoScrollSpeed === 'number' && savedConfig.autoScrollSpeed > 0
           ? Math.min(500, Math.max(2, Math.round(savedConfig.autoScrollSpeed)))
           : Math.min(500, Math.max(2, Math.round(legacyAutoScrollSpeed))),
@@ -4050,8 +4059,9 @@ export const useReaderStore = defineStore('reader', () => {
       }
       // 卷标题章（`第一卷` 之类）的正文天然为空，它不是解析失败：
       // 阅读页会把它渲染成居中的大标题页（对齐 legado 的 isVolumeTitle）。
-      // 未标 isVolume 的空正文仍然按解析失败上报，避免把真正的坏书源掩盖掉。
-      if (!chapterContent.trim() && !chapter.isVolume) {
+      // 本地书同样可能只有标题、没有正文，不能套用书源正文规则报错。
+      // 远端书源未标 isVolume 的空正文仍然按解析失败上报。
+      if (!chapterContent.trim() && !chapter.isVolume && !localBook) {
         throw new Error(t('readerMessages.emptyContentRule'))
       }
       // 任何拿到正文的路径都入缓存, 而不是只由 loadChapter 回写。
@@ -4078,8 +4088,8 @@ export const useReaderStore = defineStore('reader', () => {
     index: number,
     forceRefresh = false,
     initialProgressOverride?: number,
-  ) {
-    if (!book.value || !chapters.value[index]) return
+  ): Promise<boolean> {
+    if (!book.value || !chapters.value[index]) return false
 
     if (legadoPositionRestoreCompleted.value?.index !== index) {
       legadoPositionRestoreCompleted.value = null
@@ -4124,8 +4134,8 @@ export const useReaderStore = defineStore('reader', () => {
         if (requestId === chapterLoadRequestId) loading.value = true
         chapterContent = await fetchChapterContent(index, forceRefresh, true)
       }
-      if (chapterContent == null) return
-      if (requestId !== chapterLoadRequestId || book.value?.bookUrl !== bookUrl) return
+      if (chapterContent == null) return false
+      if (requestId !== chapterLoadRequestId || book.value?.bookUrl !== bookUrl) return false
 
       const previousSavedIndex = book.value.durChapterIndex ?? 0
       const previousSavedProgress = decodeServerProgress(book.value.durChapterPos)
@@ -4170,12 +4180,13 @@ export const useReaderStore = defineStore('reader', () => {
       loading.value = false
 
       if (!isOpeningSavedChapter) {
-        void persistProgress(index, cloudProgress ?? 0)
+        void persistProgress(index, initialProgress)
       }
 
       if (config.enablePreload) {
         void preloadAroundChapter(index)
       }
+      return true
     } catch (error) {
       // 章节加载失败必须让用户看到原因(如书源提示"VIP专属内容"、正文规则为空、
       // 网络失败)。此前错误只向上抛: 目录/跳章的调用点没有 catch, 变成未处理
@@ -4184,6 +4195,7 @@ export const useReaderStore = defineStore('reader', () => {
         const message = error instanceof Error ? error.message : String(error ?? '')
         appStore.showToast(message.trim() || t('readerMessages.chapterLoadFailed'), 'error')
       }
+      return false
     } finally {
       // 只收尾 loading：阶段提示由 fetchChapterContent 的持有者机制管理，
       // 这里再清一次会误清连续模式下并发加载刚设置的提示。
@@ -4267,21 +4279,28 @@ export const useReaderStore = defineStore('reader', () => {
 
   function resolveChapterIndexByTitle(list: BookChapter[], targetTitle?: string, fallbackIndex = 0) {
     if (!list.length) return 0
+    const fallback = Math.max(0, Math.min(list.length - 1, fallbackIndex))
     const normalizedTarget = normalizeChapterTitle(targetTitle)
     if (!normalizedTarget) {
-      return Math.max(0, Math.min(list.length - 1, fallbackIndex))
+      return fallback
     }
 
-    const exactIndex = list.findIndex((chapter) => normalizeChapterTitle(chapter.title) === normalizedTarget)
-    if (exactIndex >= 0) return exactIndex
-
-    const partialIndex = list.findIndex((chapter) => {
+    let exactIndex = -1
+    let partialIndex = -1
+    const distance = (index: number) => Math.abs(index - fallback)
+    list.forEach((chapter, index) => {
       const title = normalizeChapterTitle(chapter.title)
-      return title.includes(normalizedTarget) || normalizedTarget.includes(title)
+      if (title === normalizedTarget && (exactIndex < 0 || distance(index) < distance(exactIndex))) {
+        exactIndex = index
+      } else if ((title.includes(normalizedTarget) || normalizedTarget.includes(title))
+        && (partialIndex < 0 || distance(index) < distance(partialIndex))) {
+        partialIndex = index
+      }
     })
+    if (exactIndex >= 0) return exactIndex
     if (partialIndex >= 0) return partialIndex
 
-    return Math.max(0, Math.min(list.length - 1, fallbackIndex))
+    return fallback
   }
 
   /* ─── Switch Source ─── */
@@ -4504,32 +4523,65 @@ export const useReaderStore = defineStore('reader', () => {
     return task
   }
 
-  async function refreshChapters() {
-    if (!book.value) return
+  async function refreshChapters(): Promise<boolean> {
+    const currentBook = book.value
+    if (!currentBook) return false
+    const requestId = bookLoadRequestId
+    const bookUrl = currentBook.bookUrl
+    const previousChapters = chapters.value
+    const previousIndex = currentIndex.value
+    const previousTitle = chapters.value[currentIndex.value]?.title
+    const previousProgress = chapterScrollProgress.value
     chaptersLoading.value = true
     bookLoadError.value = ''
     try {
       preloadedContent.value.clear()
       preloadingContent.clear()
       chapterPreloadGeneration += 1
-      markTocChecked(book.value.bookUrl)
-      const fresh = await fetchTocListWithStabilizing()
+      let fresh: BookChapter[]
+      if (isLocalTxtBook(currentBook)) {
+        const rebuilt = await rebuildLocalTxtTocs(bookUrl)
+        if (rebuilt.failed > 0 || rebuilt.rebuilt === 0) {
+          throw new Error(t('readerMessages.localTxtTocRebuildFailed'))
+        }
+        if (requestId !== bookLoadRequestId || book.value?.bookUrl !== bookUrl) return false
+        fresh = await getChapterList({ bookUrl, bookSourceUrl: currentBook.origin })
+      } else {
+        markTocChecked(bookUrl)
+        fresh = await fetchTocListWithStabilizing()
+      }
+      if (requestId !== bookLoadRequestId || book.value?.bookUrl !== bookUrl) return false
       if (!fresh.length) {
         // 目录刷成空必须报出来。此前这里静默接受空数组：目录列表直接变空白，
         // 阅读页正文也不动，用户只会以为"刷新按钮坏了"。
         throw new Error(t('readerMessages.emptyCatalogError'))
       }
       chapters.value = fresh
-      const targetIndex = Math.max(0, Math.min(chapters.value.length - 1, currentIndex.value))
+      const targetIndex = resolveChapterIndexByTitle(fresh, previousTitle, currentIndex.value)
       if (chapters.value[targetIndex]) {
-        await loadChapter(targetIndex, true)
+        const refreshChapterRequestId = chapterLoadRequestId + 1
+        if (!await loadChapter(targetIndex, true, previousProgress)) {
+          if (requestId === bookLoadRequestId
+            && book.value?.bookUrl === bookUrl
+            && chapterLoadRequestId === refreshChapterRequestId) {
+            chapters.value = previousChapters
+            currentIndex.value = previousIndex
+            chapterScrollProgress.value = previousProgress
+          }
+          return false
+        }
+        saveReaderSession()
       }
+      return true
     } catch (error) {
+      if (requestId !== bookLoadRequestId || book.value?.bookUrl !== bookUrl) return false
       const message = (error instanceof Error ? error.message : String(error ?? '')).trim()
       appStore.showToast(message || t('readerMessages.refreshCatalogFailed'), 'error')
       throw error
     } finally {
-      chaptersLoading.value = false
+      if (requestId === bookLoadRequestId && book.value?.bookUrl === bookUrl) {
+        chaptersLoading.value = false
+      }
     }
   }
 
@@ -4578,14 +4630,31 @@ export const useReaderStore = defineStore('reader', () => {
     } catch { /* ignore */ }
   }
 
-  async function addBookmark(pos: number = 0, snippet: string = '') {
+  /**
+   * 书签的章内位置按 Legado 的 0..10000 比例落库（与 `durChapterPos`、
+   * `normalizeBookmarkPosition` 同一套约定）。
+   *
+   * 不能直接存 `scrollTop`：它是像素，既带小数（翻页补间每帧写入的是插值，
+   * 高 DPI 下浏览器也按小数保存滚动偏移），又和读取方的比例约定对不上 ——
+   * 存像素时 Rust 侧 `chapter_pos: i32` 会因浮点反序列化失败拒掉整条书签
+   * （用户看到「加入书签失败」）；就算取整落库，打开书签也会按
+   * `像素 / 10000` 解码，落到章首附近或章尾。
+   */
+  function encodeBookmarkPosition(progress: number): number {
+    if (!Number.isFinite(progress)) return 0
+    return Math.round(Math.max(0, Math.min(1, progress)) * BOOKMARK_POSITION_SCALE)
+  }
+
+  async function addBookmark(snippet: string = '') {
     if (!book.value || !currentChapter.value) return
     const b: Bookmark = {
       bookName: book.value.name,
       bookAuthor: book.value.author,
       chapterIndex: currentIndex.value,
       chapterName: currentChapter.value.title,
-      chapterPos: pos,
+      // 进度由 handleScroll / syncHorizontalPageState 实时维护，三种阅读模式
+      // （纵向滚动、左右翻页、连续阅读）都覆盖；调用方不再各自传 scrollTop。
+      chapterPos: encodeBookmarkPosition(chapterScrollProgress.value),
       bookText: snippet
         || stripInvisibleMarkup(content.value).slice(0, 50).replace(/<[^>]+>/g, ''),
       time: Date.now(),

@@ -142,7 +142,13 @@
           <div v-if="!appStore.isWebMode && config.readerBackgroundImage" class="setting-row">
             <label>{{ t('reader.imageOpacity') }}</label>
             <div class="range-field">
-              <div class="range-track" :style="{ '--fill': readerImageOpacityPercent + '%' }">
+              <div
+                class="range-track"
+                :style="{ '--fill': readerImageOpacityPercent + '%' }"
+                :title="readerImageOpacityLocked
+                  ? t('readerControls.imageOpacityLockedTip')
+                  : ''"
+              >
                 <input
                   class="settings-slider"
                   type="range"
@@ -150,6 +156,7 @@
                   max="1"
                   :step="READER_BACKGROUND_OPACITY_STEP"
                   :value="config.readerImageOpacity"
+                  :disabled="readerImageOpacityLocked"
                   @input="store.updateConfig('readerImageOpacity', Number(($event.target as HTMLInputElement).value))"
                 >
               </div>
@@ -160,6 +167,7 @@
                   max="100"
                   step="1"
                   :value="readerOpacityToPercent(config.readerImageOpacity)"
+                  :disabled="readerImageOpacityLocked"
                   @change="applyReaderOpacityPercent(($event.target as HTMLInputElement).value, $event.target as HTMLInputElement)"
                 >
                 <span>%</span>
@@ -545,6 +553,18 @@
               <span class="range-value range-value--text">
                 {{ config.animateDuration === 0 ? t('common.off') : `${config.animateDuration} ms` }}
               </span>
+            </div>
+          </div>
+          <div v-if="config.readMethod !== '左右翻页'" class="setting-row">
+            <label>{{ t('readerControls.keepPreviousLastLine') }}</label>
+            <div class="switch-line">
+              <button
+                class="switch"
+                role="switch"
+                :aria-checked="config.keepPreviousPageLastLine"
+                :class="{ on: config.keepPreviousPageLastLine }"
+                @click="store.updateConfig('keepPreviousPageLastLine', !config.keepPreviousPageLastLine)"
+              ></button>
             </div>
           </div>
         </div>
@@ -1391,13 +1411,22 @@
                 :key="keyId"
                 type="button"
                 class="key-chip"
-                :class="{ conflict: keyHasConflict(keyId) }"
-                :title="keyHasConflict(keyId) ? keyConflictTitle(keyId) : t('reader.clickToUnbind')"
+                :class="{
+                  conflict: keyHasConflict(keyId),
+                  locked: isFixedHotkeyKey(keyId),
+                }"
+                :title="keyChipTitle(keyId)"
+                :disabled="isFixedHotkeyKey(keyId)"
                 @click="unbindKey(action.id, keyId)"
               >
+                <span
+                  v-if="isFixedHotkeyKey(keyId)"
+                  class="key-chip-lock"
+                  aria-hidden="true"
+                ><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="7" width="10" height="7" rx="1.5" /><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0V7" /></svg></span>
                 {{ getFormattedHotkeyLabel(keyId) }}
                 <span v-if="keyHasConflict(keyId)" class="key-chip-warn">!</span>
-                <span class="key-chip-remove">×</span>
+                <span v-else-if="!isFixedHotkeyKey(keyId)" class="key-chip-remove">×</span>
               </button>
               <!-- 录入按键: 点开后直接按键盘, 任意键都能绑。
                    平时只留一个「＋」, 悬停或键盘聚焦到该行才显形 —— 十四个功能
@@ -1514,6 +1543,7 @@ import {
   hotkeyIdFromMouseEvent,
   hotkeyIdFromWheelEvent,
   hotkeyLabel,
+  isFixedHotkeyKey,
   isMouseButtonKeyId,
   setHotkeyCaptureActive,
   type HotkeyActionId,
@@ -1641,6 +1671,8 @@ const pageVerticalPercent = computed(() => rangePercent(config.value.pageVertica
 const animateDurationPercent = computed(() => rangePercent(config.value.animateDuration, 0, 1000))
 const readerImageOpacityPercent = computed(() => readerOpacityToPercent(config.value.readerImageOpacity))
 const opacityDisclosureOpen = ref(false)
+/** 背景不透明度低于 100% 时整页已与桌面混合，图片透明度不再单独生效，禁用调节。 */
+const readerImageOpacityLocked = computed(() => config.value.readerWindowOpacity < 1)
 const readerTextOpacityPercent = computed(() => readerOpacityToPercent(config.value.readerTextOpacity))
 /** 面板不透明度的有效下限（百分比整数），滑块的 min 就是它。 */
 const panelOpacityFloorPercent = computed(() => Math.round(READER_PANEL_OPACITY_MIN * 100))
@@ -2039,7 +2071,14 @@ onBeforeUnmount(() => {
   window.removeEventListener('mouseup', handleCaptureMouseUp, true)
 })
 
+function keyChipTitle(keyId: string): string {
+  if (isFixedHotkeyKey(keyId)) return t('readerControls.fixedHotkeyLocked')
+  return keyHasConflict(keyId) ? keyConflictTitle(keyId) : t('reader.clickToUnbind')
+}
+
 function unbindKey(actionId: HotkeyActionId, keyId: string) {
+  // 双保险: 按钮已禁用, 固定键也不允许从别的路径被解绑。
+  if (isFixedHotkeyKey(keyId)) return
   store.unbindHotkeyKey(keyId, actionId)
 }
 
@@ -3729,6 +3768,31 @@ onMounted(async () => {
 
 .key-chip:hover .key-chip-remove {
   opacity: 1;
+}
+
+/* 固定键位: 只展示、不可改 —— 不给危险色的悬停反馈, 也不画解绑符号。 */
+.key-chip.locked {
+  cursor: default;
+  opacity: 0.9;
+}
+
+/* 小锁: 明确说明这个键为什么不给解绑, 免得用户以为是坏了。 */
+.key-chip-lock {
+  display: inline-flex;
+  align-items: center;
+  color: var(--sk-muted);
+  opacity: 0.8;
+}
+
+.key-chip-lock svg {
+  width: 10px;
+  height: 10px;
+}
+
+.key-chip.locked:hover {
+  border-color: var(--settings-field-border);
+  background: var(--settings-field-bg);
+  color: inherit;
 }
 
 /* 冲突标记: 该键在当前模式下有多个动作, 只有第一个会执行。 */

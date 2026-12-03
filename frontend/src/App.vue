@@ -9,7 +9,7 @@
     :style="appShellStyle"
   >
     <div
-      v-if="showCustomBackground"
+      v-if="showShellBackgroundLayer"
       class="app-custom-background"
       aria-hidden="true"
       :style="customBackgroundStyle"
@@ -36,6 +36,8 @@
     <SourceManager v-model="appStore.showSourceManager" />
     <WebdavManager v-model="appStore.showWebdavManager" />
     <BookmarkManager v-model="appStore.showBookmarkManager" />
+    <TxtTocRuleManager v-model="appStore.showTxtTocRuleManager" />
+    <SettingsReplaceRuleManager v-model="appStore.showReplaceRuleManager" />
     <ConfirmDialog />
     <UpdateProgressDialog />
     <ContextMenu />
@@ -73,12 +75,15 @@ import SettingsDrawer from './components/SettingsDrawer.vue'
 import SourceManager from './components/SourceManager.vue'
 import WebdavManager from './components/WebdavManager.vue'
 import BookmarkManager from './components/BookmarkManager.vue'
+import TxtTocRuleManager from './components/TxtTocRuleManager.vue'
+import SettingsReplaceRuleManager from './components/SettingsReplaceRuleManager.vue'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import UpdateProgressDialog from './components/UpdateProgressDialog.vue'
 import ContextMenu from './components/ContextMenu.vue'
 import TitleBar from './components/TitleBar.vue'
 import { resolveWindowClose } from './utils/windowClose'
 import { resolveShellBackgroundImage } from './utils/readerColor'
+import { hexColorToRgba } from './utils/readerBackground'
 import { resetFullscreenIntent, toggleAppFullscreen } from './composables/useAppFullscreen'
 import { resolveHotkeyAction, type HotkeyActionId } from './utils/readerHotkeys'
 import { matchesShortcut } from './utils/bossKey'
@@ -100,11 +105,15 @@ const titlebarSurface = computed<'settings' | 'reader-panel' | null>(() => {
     appStore.showSourceManager
     || appStore.showWebdavManager
     || appStore.showBookmarkManager
+    || appStore.showTxtTocRuleManager
+    || appStore.showReplaceRuleManager
   ) return 'settings'
   if (route.name === 'reader' && readerStore.activePanel) return 'reader-panel'
   return null
 })
+/** 阅读页即使没有图也需要这一层铺主题色，因此把"有背景层"与"有图"分开。 */
 const showCustomBackground = computed(() => Boolean(shellBackgroundImage.value))
+const showShellBackgroundLayer = computed(() => showCustomBackground.value || route.name === 'reader')
 const shellBackgroundImage = computed(() => {
   const onReader = route.name === 'reader'
   // 不按页面清空参数: 由 resolveShellBackgroundImage 自己按 onReader 分流。
@@ -118,8 +127,8 @@ const shellBackgroundImage = computed(() => {
   }, onReader)
 })
 const appShellStyle = computed(() => ({
-  // 阅读页自己的 CSS 背景层负责可见底色；外壳保持透明，才能让窗口
-  // 不透明度真正叠加到桌面，而不是叠在 html/body 的不透明底上。
+  // 阅读页背景由下面的 .app-custom-background / 阅读页遮罩负责；外壳本身透明，
+  // 才能让 CSS 背景层真正透出桌面。
   background: route.name === 'reader' ? 'transparent' : 'var(--color-bg)',
 }))
 const customBackgroundStyle = computed(() => {
@@ -131,14 +140,43 @@ const customBackgroundStyle = computed(() => {
   const imageOpacity = usingReaderImage
     ? readerStore.config.readerImageOpacity
     : readerStore.config.backgroundOpacity
-  return {
+  // 阅读页整窗只铺这一层：图 + 主题色一次性调和，标题栏与正文都透出它，
+  // 因此图片天然连续。整层再按「背景不透明度」透出桌面。
+  const onReader = route.name === 'reader'
+  const readerThemeBody = readerStore.readerTheme.body
+  const readerImageAlpha = readerStore.config.readerImageOpacity
+  const readerWindowOpacity = readerStore.config.readerWindowOpacity
+  const style: Record<string, string | undefined> = {
     // 图铺在外壳最底层(标题栏也在其中), 因此标题栏必须透明才能透出背景。
     backgroundImage: shellBackgroundImage.value ? `url("${shellBackgroundImage.value}")` : undefined,
-    opacity: imageOpacity,
+    // 阅读页：主题色按图片透明度让位给背景图；整层再乘背景不透明度。
+    // 非阅读页：沿用图片自己的透明度。
+    opacity: String(onReader ? readerWindowOpacity : imageOpacity),
   }
+  if (onReader) {
+    // 没有图时也要铺主题色；否则移除背景图后这一层只剩透明，背景不透明度
+    // 虽然是 100%，实际却把桌面露出来（用户反馈的正是这个）。
+    if (!shellBackgroundImage.value) {
+      style.backgroundColor = readerThemeBody
+      return style
+    }
+    // 第一层是主题色遮罩，alpha = 1 - 图片透明度；第二层是图。
+    // 遮罩整层均匀，不会出现上淡下浓；底色始终实色，背景不透明度 100%
+    // 不会透出桌面。
+    const maskAlpha = 1 - readerImageAlpha
+    const mask = hexColorToRgba(readerThemeBody, maskAlpha)
+    style.backgroundColor = readerThemeBody
+    style.backgroundImage = [
+      `linear-gradient(${mask}, ${mask})`,
+      `url("${shellBackgroundImage.value}")`,
+    ].join(', ')
+    style.backgroundSize = 'cover'
+    style.backgroundPosition = 'center'
+  }
+  return style
 })
 
-const stopBackgroundClassSync = watch(showCustomBackground, (active) => {
+const stopBackgroundClassSync = watch(showShellBackgroundLayer, (active) => {
   if (typeof document === 'undefined') return
   document.body.classList.toggle('custom-background-active', active)
 }, { immediate: true })

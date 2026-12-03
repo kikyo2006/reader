@@ -20,6 +20,7 @@ use crate::storage::cache::file_cache::FileCache;
 use crate::service::local_pdf_book::{is_local_pdf_origin, is_local_pdf_url};
 use crate::util::hash::md5_hex;
 use crate::util::text::{normalize_source_url, repair_encoded_url, visible_char_count};
+use futures::stream::{self, StreamExt};
 use serde_json::json;
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -30,6 +31,9 @@ use std::time::{Duration, SystemTime};
 use tokio::fs;
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::{sleep, Instant};
+
+/// 批量删除时同时清理多本书的缓存，限制并发避免磁盘和封面目录扫描互相拖慢。
+const DELETE_CACHE_CLEANUP_CONCURRENCY: usize = 8;
 
 /// 书源 JS 调用 `java.showBrowser(url, html)` 时捕获的请求, 供前端弹出面板。
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -434,7 +438,9 @@ async fn source_state_dir_is_empty(dir: &std::path::Path) -> bool {
 ///
 /// 两条路径，对应 legado `ContentProcessor` 的「去除重复标题」：
 ///
-/// 1. **HTML 标题块**（`<h1>`、`class="title"` 等）—— 只剥离第一个明确标题元素。
+/// 1. **HTML 标题块**（`<h1>`、`<header><div class="tt-title">`、`class="title"` 等）
+///    —— 剥掉开头第一个标题块。判断标准与手机端一致：这一块的**可见文字就是
+///    本章标题**（忽略空白、书名与标点），或它本身是个标题标签/标题类名容器。
 /// 2. **纯文本标题行** —— 一类书源的正文规则把标题一起交回来了（`class.con@text`
 ///    之类），正文第一行就是「第六十七章 荒塔与绿铜」。
 ///
@@ -447,7 +453,7 @@ async fn source_state_dir_is_empty(dir: &std::path::Path) -> bool {
 /// 只剥离开头一处，且必须整行匹配（标题后紧跟换行或正文），避免把以标题
 /// 开头的正文行整段吃掉。
 fn strip_leading_content_title(content: &str, chapter_title: Option<&str>) -> String {
-    let stripped_html = strip_leading_html_title(content);
+    let stripped_html = strip_leading_html_title(content, chapter_title);
     if stripped_html != content {
         return stripped_html;
     }
@@ -506,7 +512,18 @@ fn strip_leading_text_title(content: &str, chapter_title: &str) -> String {
 }
 
 /// HTML 路径：剥离开头第一个明确的标题元素，保留图片和普通正文。
-fn strip_leading_html_title(content: &str) -> String {
+///
+/// 书源的标题块有几种常见写法：
+///
+/// - `<h1>第六十七章 荒塔与绿铜</h1>` —— 标题标签；
+/// - `<p class="chapter-title">…</p>` / `<div class="tt-title">…</div>` —— 标题类名；
+/// - `<header><div class="tt-title">第60章 灵识，莲花丹炉</div></header>`
+///   （番茄系模板）—— 外层容器本身不带标题类名，但**整块文字就是本章标题**。
+///
+/// 最后一种按文字判断，与手机端 `ContentProcessor` 的
+/// `^(\s|\p{P}|书名)*标题(\s)*` 同义：允许书名与标点前缀、行尾标点，但整块必须
+/// 只有标题。容器里还有正文段落时文字不可能相等，自然不会误剥。
+fn strip_leading_html_title(content: &str, chapter_title: Option<&str>) -> String {
     let trimmed_start = content.trim_start_matches(|ch: char| {
         ch.is_whitespace() || matches!(ch, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}')
     });
@@ -525,40 +542,19 @@ fn strip_leading_html_title(content: &str) -> String {
         .unwrap_or("")
         .to_ascii_lowercase();
     let is_heading = matches!(tag.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
-    let lower_opening = opening.to_ascii_lowercase();
-    let is_title_class = tag == "p"
-        && (lower_opening.contains("chapter-title")
-            || lower_opening.contains("chapter_title")
-            || lower_opening.contains("class=\"title")
-            || lower_opening.contains("class='title"));
-    // `.con@html` returns the container's outer HTML, so the first node is
-    // usually `<div class="con">` and the chapter heading lives inside it.
-    if matches!(tag.as_str(), "div" | "section" | "article") {
-        let close_tag = format!("</{tag}>");
-        let lower = trimmed_start.to_ascii_lowercase();
-        let Some(close_offset) = lower[opening_end + 1..].find(&close_tag) else {
-            return content.to_string();
-        };
-        let inner_end = opening_end + 1 + close_offset;
-        let inner = &trimmed_start[opening_end + 1..inner_end];
-        let stripped_inner = strip_leading_html_title(inner);
-        if stripped_inner == inner {
-            return content.to_string();
-        }
-        return format!(
-            "{}{}{}",
-            &trimmed_start[..opening_end + 1],
-            stripped_inner,
-            &trimmed_start[inner_end..]
-        );
-    }
-    let close_tag = format!("</{tag}>");
+    // `class="tt-title"` / `class="chapter-title"` 这类都算标题容器。
+    // 只看完整词元（`subtitle` 不算），避免把「小标题」当章名剥掉。
+    let is_title_class = opening_has_title_class(opening);
     let lower = trimmed_start.to_ascii_lowercase();
-    let Some(close_offset) = lower[opening_end + 1..].find(&close_tag) else {
+    let inner_start = opening_end + 1;
+    // 必须按同名标签的嵌套深度找闭合标签。书源的 `.con@html` 经常是
+    // `<div class="con"><div class="tt-title">标题</div><p>正文</p></div>`；
+    // 直接 `find("</div>")` 会停在内层标题的 `</div>` 上，把 inner_html
+    // 截成半截，既可能把外层容器误判成标题块，也会让递归剥标题失败。
+    let Some((inner_end, end)) = find_matching_close_tag(&lower, &tag, inner_start) else {
         return content.to_string();
     };
-    let end = opening_end + 1 + close_offset + close_tag.len();
-    let inner_html = &trimmed_start[opening_end + 1..opening_end + 1 + close_offset];
+    let inner_html = &trimmed_start[inner_start..inner_end];
     static TITLE_TAG_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let title_tag_re = TITLE_TAG_RE.get_or_init(|| Regex::new(r"<[^>]+>").expect("title tag regex"));
     let inner_text = title_tag_re.replace_all(inner_html, "").into_owned();
@@ -566,13 +562,284 @@ fn strip_leading_html_title(content: &str) -> String {
     static CHAPTER_HEADING_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let chapter_heading_re = CHAPTER_HEADING_RE
         .get_or_init(|| Regex::new(r"^第[0-9一二三四五六七八九十百千零〇两]+[章节回卷]").expect("chapter heading regex"));
-    let chapter_heading = tag == "p"
-        && inner_text.chars().count() <= 80
-        && chapter_heading_re.is_match(inner_text);
-    if !is_heading && !is_title_class && !chapter_heading {
-        return content.to_string();
+    // 整块文字就是本章标题（与目录标题一致时才成立）。
+    let matches_chapter_title =
+        chapter_title.is_some_and(|title| text_is_chapter_title(inner_text, title));
+    // 标签/类名启发式只对「纯行内内容」的块生效，避免把带正文的容器整块剥掉。
+    let inline_only = inner_has_only_inline_markup(inner_html);
+    let short_enough = inner_text.chars().count() <= 80;
+    let chapter_heading = inline_only && short_enough && chapter_heading_re.is_match(inner_text);
+    // 块里带图片/媒体时一律不按标题处理：那多半是封面或插图块，删了会丢内容。
+    let title_block = is_heading
+        || (!inner_has_media(inner_html)
+            && (matches_chapter_title
+                || (inline_only && short_enough && (is_title_class || chapter_heading))));
+    if title_block {
+        return trimmed_start[end..].trim_start().to_string();
     }
-    trimmed_start[end..].trim_start().to_string()
+    // `.con@html` / `<article>` 返回的是容器的外层 HTML，标题往往在里面。
+    // 容器本身不是标题时，递归剥它内部开头的第一个标题块。
+    if matches!(
+        tag.as_str(),
+        "div" | "section" | "article" | "header" | "footer" | "main" | "body"
+    ) {
+        let stripped_inner = strip_leading_html_title(inner_html, chapter_title);
+        if stripped_inner != inner_html {
+            // 内层被剥空时这层容器也一起收掉，避免留下 `<header></header>`
+            // 这种空壳（它不影响阅读，但会多一段空行/空块间距）。
+            let stripped_text = title_tag_re.replace_all(&stripped_inner, "");
+            if stripped_text.trim().is_empty() && !inner_has_media(&stripped_inner) {
+                return trimmed_start[end..].trim_start().to_string();
+            }
+            return format!(
+                "{}{}{}",
+                &trimmed_start[..inner_start], stripped_inner, &trimmed_start[inner_end..]
+            );
+        }
+    }
+    content.to_string()
+}
+
+/// 在 `lower[content_start..]` 中按同名标签嵌套深度找到与开标签配对的闭合标签。
+///
+/// 返回 `(inner_end, end)`：`inner_end` 是闭合标签起点，`end` 是闭合标签 `>`
+/// 之后的位置。只做标题剥离需要的轻量扫描，不处理注释/脚本里的伪标签；书源
+/// 正文路径已经由 `@html` 去掉 script/style，正常内容不会触发这些边界。
+fn find_matching_close_tag(lower: &str, tag: &str, content_start: usize) -> Option<(usize, usize)> {
+    if tag.is_empty() {
+        return None;
+    }
+    let open_needle = format!("<{tag}");
+    let close_needle = format!("</{tag}");
+    let mut depth = 1usize;
+    let mut cursor = content_start;
+    while cursor < lower.len() {
+        let next_open = find_tag_name_boundary(lower, &open_needle, cursor, false);
+        let next_close = find_tag_name_boundary(lower, &close_needle, cursor, true);
+        match (next_open, next_close) {
+            (Some(open), Some(close)) if open < close => {
+                depth += 1;
+                cursor = open + open_needle.len();
+            }
+            (Some(_), Some(close)) | (None, Some(close)) => {
+                depth -= 1;
+                if depth == 0 {
+                    let end = lower[close..].find('>')? + close + 1;
+                    return Some((close, end));
+                }
+                cursor = close + close_needle.len();
+            }
+            (Some(open), None) => {
+                depth += 1;
+                cursor = open + open_needle.len();
+            }
+            (None, None) => break,
+        }
+    }
+    None
+}
+
+/// 找到以 `needle` 开头、且标签名后面确实是空白/`/`/`>` 的位置，避免
+/// `<div` 命中 `<divine>`；闭合标签则只接受空白或 `>`。
+fn find_tag_name_boundary(
+    lower: &str,
+    needle: &str,
+    from: usize,
+    closing: bool,
+) -> Option<usize> {
+    let mut search_from = from;
+    while search_from < lower.len() {
+        let relative = lower[search_from..].find(needle)?;
+        let index = search_from + relative;
+        let after = lower.as_bytes().get(index + needle.len()).copied();
+        let valid = match after {
+            Some(byte) if closing => byte.is_ascii_whitespace() || byte == b'>',
+            Some(byte) => byte.is_ascii_whitespace() || byte == b'/' || byte == b'>',
+            None => false,
+        };
+        if valid {
+            return Some(index);
+        }
+        search_from = index + needle.len();
+    }
+    None
+}
+
+/// 开标签的 class 里是否有独立的 `title` 词元（`tt-title`、`chapter_title` 等）。
+///
+/// 按 `-`/`_`/`:`/`.` 切词后再比对，而不是简单看「包含 title」：
+/// `class="subtitle"` 也含这几个字母，却不是章节名，不该整块剥掉。
+fn opening_has_title_class(opening: &str) -> bool {
+    static CLASS_ATTR_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let class_re = CLASS_ATTR_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("class attr regex")
+    });
+    let Some(class) = class_re
+        .captures(opening)
+        .and_then(|captures| captures.get(1).or_else(|| captures.get(2)))
+        .map(|m| m.as_str())
+    else {
+        return false;
+    };
+    class.split_whitespace().any(|token| {
+        token
+            .split(|ch: char| matches!(ch, '-' | '_' | ':' | '.'))
+            .any(|segment| segment.eq_ignore_ascii_case("title"))
+    })
+}
+
+/// 标题比较用的归一化键：去掉空白与零宽字符，保留标点。
+fn title_compare_key(text: &str) -> String {    text.chars()
+        .filter(|ch| {
+            !ch.is_whitespace()
+                && !matches!(
+                    ch,
+                    '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'
+                )
+        })
+        .collect()
+}
+
+/// 一段文字是否「就是本章标题」。
+///
+/// 与 legado `^(\s|\p{P}|书名)*标题(\s)*` 对齐：忽略空白；允许 `《书名》` 或
+/// 标点作前缀；允许标题行末多一个句号之类的标点。
+fn text_is_chapter_title(text: &str, chapter_title: &str) -> bool {
+    let text_key = title_compare_key(text);
+    let title_key = title_compare_key(chapter_title);
+    if text_key.is_empty() || title_key.is_empty() {
+        return false;
+    }
+    if text_key == title_key {
+        return true;
+    }
+    if let Some(prefix) = text_key.strip_suffix(&title_key) {
+        if title_prefix_is_noise(prefix) {
+            return true;
+        }
+    }
+    match strip_title_tail_punct(&text_key) {
+        Some(trimmed) => {
+            trimmed == title_key
+                || trimmed
+                    .strip_suffix(&title_key)
+                    .is_some_and(title_prefix_is_noise)
+        }
+        None => false,
+    }
+}
+
+/// 标题前面的噪声：`《书名》` 或纯标点，不能是实际文字。
+fn title_prefix_is_noise(prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    let mut rest = prefix;
+    if let Some(after_book_mark) = rest.strip_prefix('《') {
+        match after_book_mark.find('》') {
+            Some(idx) => rest = &after_book_mark[idx + '》'.len_utf8()..],
+            None => return false,
+        }
+    }
+    rest.chars().all(is_title_noise_char)
+}
+
+/// 标题比较时允许出现在前后、不参与比较的标点符号。
+fn is_title_noise_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '《' | '》'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+            | '"'
+            | '\''
+            | '「'
+            | '」'
+            | '『'
+            | '』'
+            | '('
+            | ')'
+            | '（'
+            | '）'
+            | '['
+            | ']'
+            | '［'
+            | '］'
+            | '【'
+            | '】'
+            | '〔'
+            | '〕'
+            | '-'
+            | '—'
+            | '–'
+            | '_'
+            | '·'
+            | '、'
+            | ','
+            | '，'
+            | '.'
+            | '。'
+            | ':'
+            | '：'
+            | ';'
+            | '；'
+            | '!'
+            | '！'
+            | '?'
+            | '？'
+            | '/'
+            | '\\'
+            | '|'
+            | '~'
+            | '～'
+            | '*'
+            | '#'
+            | '@'
+            | '$'
+            | '%'
+            | '％'
+            | '＆'
+            | '&'
+            | '+'
+            | '='
+            | '^'
+            | '`'
+    )
+}
+
+/// 去掉标题行末尾的标点（`第60章 灵识，莲花丹炉。`），返回剩余部分。
+fn strip_title_tail_punct(text_key: &str) -> Option<&str> {
+    let trimmed = text_key.trim_end_matches(is_title_noise_char);
+    (trimmed != text_key && !trimmed.is_empty()).then_some(trimmed)
+}
+
+/// 块内只含行内标签（没有段落、图片等块级内容）。
+///
+/// 标题类名与「第 X 章」启发式只对这类块生效：带正文段落的容器不应整块删除。
+fn inner_has_only_inline_markup(inner: &str) -> bool {
+    static BLOCK_TAG_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let block_tag_re = BLOCK_TAG_RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)<(?:p|div|section|article|header|footer|aside|nav|main",
+            r"|table|thead|tbody|tfoot|tr|td|th|caption",
+            r"|ul|ol|li|dl|dt|dd|figure|figcaption|blockquote|pre|hr",
+            r"|form|fieldset|details|summary)\b"
+        ))
+        .expect("block tag regex")
+    });
+    !block_tag_re.is_match(inner)
+}
+
+/// 块内是否含图片/媒体：命中时不能按「文字等于标题」剥整块，否则会顺手删掉图。
+fn inner_has_media(inner: &str) -> bool {
+    static MEDIA_TAG_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let media_tag_re = MEDIA_TAG_RE.get_or_init(|| {
+        Regex::new(r"(?i)<(?:img|picture|video|audio|svg|canvas|iframe|object|embed)\b")
+            .expect("media tag regex")
+    });
+    media_tag_re.is_match(inner)
 }
 
 /// 取消错误标记: 让调用方能把它与「站点请求失败」区分开。
@@ -2724,9 +2991,11 @@ impl BookService {
         Ok(all_content)
     }
 
-    /// 换源迁移：把旧 bookUrl 的章节缓存目录整体移到新 bookUrl 下。
-    /// 与 legado 的 `BookHelp.updateCacheFolder` 一致：缓存跟随这本书走，
-    /// 但不跨书源共享。目标目录已存在时不覆盖，避免两边缓存混在一起。
+    /// 把旧 bookUrl 的章节缓存目录整体移到新 bookUrl 下。
+    ///
+    /// **换源流程不再调用它**（issue #61）：正文属于产生它的书源，跨源搬目录
+    /// 会让新源下的读取持续命中旧源正文，用户换源后必须逐章刷新才能看到新内容。
+    /// 保留这个方法只是给「明确知道两个 bookUrl 指向同一内容」的迁移场景用。
     pub async fn move_book_cache(
         &self,
         user_ns: &str,
@@ -2778,8 +3047,12 @@ impl BookService {
     }
 
     /// 换源重映射：旧源目录里已有的正文按「章节地址相同优先、标题唯一时兜底」
-    /// 改名到新源的章节地址下。与 legado 的 `BookHelp.remapContentCache` 一致，
-    /// 缓存不跨源共享，但同一本书换源后已下载的章节仍能继续读。
+    /// 改名到新源的章节地址下。
+    ///
+    /// **换源流程不再调用它**（issue #61）：按标题匹配只能证明章节名一样，不能
+    /// 证明正文来自同一个源 —— 旧源返回登录提示/防盗页时，这段错误文本会被
+    /// 当成新源的正文一路读下去。缓存应保持按 bookUrl（即按源）隔离。
+    /// 保留这个方法只是给显式的、人工确认过的缓存迁移场景用。
     pub async fn remap_chapter_cache(
         &self,
         user_ns: &str,
@@ -3423,6 +3696,26 @@ impl BookService {
         Ok(normalized)
     }
 
+    /// 在书架写锁内做一次读-改-写。
+    ///
+    /// 批量本地书导入只需要给目标书写分组。若仍让前端拿整份书架调用
+    /// `save_books`, 导入期间另一个窗口的进度或排序就可能被旧快照覆盖。
+    pub async fn update_books_in_place<F>(
+        &self,
+        user_ns: &str,
+        update: F,
+    ) -> Result<(), AppError>
+    where
+        F: FnOnce(&mut Vec<Book>) -> Result<bool, AppError>,
+    {
+        let _write_guard = self.bookshelf_write_lock.lock().await;
+        let mut list = self.read_bookshelf(user_ns).await?;
+        if update(&mut list)? {
+            self.write_bookshelf(user_ns, &list).await?;
+        }
+        Ok(())
+    }
+
     /// 封面地址带时效签名时会过期，过期后回源 403、且书架只存旧地址。
     /// 取到新地址的图之后，把书架里的 `cover_url` 换成新地址；只改这一条，
     /// 避免整份 `Book` 回写覆盖掉别处刚写入的进度或自定义封面。
@@ -3761,18 +4054,54 @@ impl BookService {
         Ok(deleted)
     }
 
-    pub async fn delete_books(&self, user_ns: &str, books: Vec<Book>) -> Result<usize, AppError> {
+    pub async fn delete_books(
+        &self,
+        user_ns: &str,
+        books: Vec<Book>,
+        mut on_progress: impl FnMut(&'static str, usize, usize, usize),
+    ) -> Result<(usize, Vec<Book>, usize), AppError> {
+        let mut progress_without_removed = |stage, current, total, failed| {
+            on_progress(stage, current, total, failed);
+        };
+        self.delete_books_with_removed_books(
+            user_ns,
+            books,
+            |stage, current, total, failed| {
+                progress_without_removed(stage, current, total, failed);
+            },
+            |_removed| {},
+        )
+        .await
+    }
+
+    pub async fn delete_books_with_removed_books(
+        &self,
+        user_ns: &str,
+        books: Vec<Book>,
+        mut on_progress: impl FnMut(&'static str, usize, usize, usize),
+        mut on_removed: impl FnMut(&[Book]),
+    ) -> Result<(usize, Vec<Book>, usize), AppError> {
+        let total = books.len();
+        on_progress("deleting", 0, total, 0);
         let _write_guard = self.bookshelf_write_lock.lock().await;
         let mut list = self.read_bookshelf(user_ns).await?;
         let mut deleted = 0usize;
         let mut removed_books: Vec<Book> = Vec::new();
+        let mut cleanup_failed = 0usize;
         for book in books {
             let matched: Vec<Book> = list
                 .iter()
                 .filter(|b| books_match_for_delete(b, &book))
                 .cloned()
                 .collect();
-            removed_books.extend(matched);
+            for matched_book in matched {
+                if !removed_books
+                    .iter()
+                    .any(|book| book.book_url == matched_book.book_url)
+                {
+                    removed_books.push(matched_book);
+                }
+            }
             let before = list.len();
             list.retain(|b| !books_match_for_delete(b, &book));
             if list.len() != before {
@@ -3781,11 +4110,77 @@ impl BookService {
         }
         if deleted > 0 {
             self.write_bookshelf(user_ns, &list).await?;
-            for removed_book in &removed_books {
-                let _ = self.clear_book_related_cache(user_ns, removed_book).await;
+            on_removed(&removed_books);
+            on_progress(
+                "cleanup",
+                0,
+                removed_books.len(),
+                cleanup_failed,
+            );
+            let mut cover_urls = Vec::new();
+            for book in &removed_books {
+                if let Some(url) = book.cover_url.as_deref() {
+                    cover_urls.push(url.to_string());
+                }
+                if let Some(url) = book.custom_cover_url.as_deref() {
+                    if book.cover_url.as_deref() != Some(url) {
+                        cover_urls.push(url.to_string());
+                    }
+                }
+            }
+
+            // 每本书的正文、书源和目录缓存互相独立。封面映射在目录里共享，
+            // 单独整批删除，避免每本书都重复扫描一次封面目录。
+            let mut cleanup = stream::iter(removed_books.clone())
+                .map(|book| {
+                    let service = self.clone();
+                    let user_ns = user_ns.to_owned();
+                    async move {
+                        let book_url = book.book_url.clone();
+                        let failed = service
+                            .clear_book_related_cache_without_cover(&user_ns, &book)
+                            .await
+                            .is_err();
+                        (book_url, failed)
+                    }
+                })
+                .buffer_unordered(DELETE_CACHE_CLEANUP_CONCURRENCY);
+            let mut completed = 0usize;
+            while let Some((book_url, failed)) = cleanup.next().await {
+                if failed {
+                    cleanup_failed += 1;
+                }
+                completed += 1;
+                if completed % 20 == 0 || completed == removed_books.len() {
+                    tracing::info!(
+                        "批量删除清理缓存 {}/{}: {}",
+                        completed,
+                        removed_books.len(),
+                        book_url
+                    );
+                }
+                on_progress(
+                    "cleanup",
+                    completed,
+                    removed_books.len(),
+                    cleanup_failed,
+                );
+            }
+
+            if !cover_urls.is_empty() {
+                if self.delete_cover_caches("public", &cover_urls).await.is_err() {
+                    cleanup_failed = (cleanup_failed + 1).min(removed_books.len());
+                    tracing::warn!("批量删除清理封面缓存失败");
+                }
+                on_progress(
+                    "cleanup",
+                    removed_books.len(),
+                    removed_books.len(),
+                    cleanup_failed,
+                );
             }
         }
-        Ok(deleted)
+        Ok((deleted, removed_books, cleanup_failed))
     }
 
     pub async fn cached_chapter_count(
@@ -4509,9 +4904,11 @@ impl BookService {
     ) -> Result<(), AppError> {
         let path = self.book_source_cache_path(user_ns, book_url);
         if path.exists() {
-            fs::remove_file(&path)
-                .await
-                .map_err(|e| AppError::Internal(e.into()))?;
+            match fs::remove_file(&path).await {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(AppError::Internal(err.into())),
+            }
         }
         Ok(())
     }
@@ -4692,44 +5089,95 @@ impl BookService {
     ) -> Result<(), AppError> {
         let path = self.chapter_list_cache_path(user_ns, toc_url);
         if path.exists() {
-            fs::remove_file(&path)
-                .await
-                .map_err(|e| AppError::Internal(e.into()))?;
+            match fs::remove_file(&path).await {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(AppError::Internal(err.into())),
+            }
         }
         Ok(())
     }
 
     async fn clear_book_related_cache(&self, user_ns: &str, book: &Book) -> Result<(), AppError> {
+        let mut failed = self
+            .clear_book_related_cache_without_cover(user_ns, book)
+            .await
+            .is_err();
+        failed |= self.clear_book_cover_cache(book).await.is_err();
+        if failed {
+            Err(AppError::Internal(anyhow::anyhow!(
+                "部分书籍缓存未清理"
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 清理正文、书源和目录缓存。封面缓存由调用方决定逐本清理还是整批清理。
+    async fn clear_book_related_cache_without_cover(
+        &self,
+        user_ns: &str,
+        book: &Book,
+    ) -> Result<(), AppError> {
         let mut chapter_urls = Vec::new();
+        let mut failed = false;
         if let Some(toc_url) = book.toc_url.as_deref().filter(|url| !url.is_empty()) {
             if let Ok(Some(chapters)) = self.load_chapter_list_cache(user_ns, toc_url).await {
                 chapter_urls.extend(chapters.into_iter().map(|chapter| chapter.url));
             }
         }
         if !book.book_url.is_empty() {
-            let _ = self.delete_book_cache(user_ns, &book.book_url).await;
-            let _ = self
+            failed |= self
+                .delete_book_cache(user_ns, &book.book_url)
+                .await
+                .is_err();
+            failed |= self
                 .delete_book_sources_cache(user_ns, &book.book_url)
-                .await;
-            let _ = self
+                .await
+                .is_err();
+            failed |= self
                 .delete_chapter_list_cache(user_ns, &book.book_url)
-                .await;
-        }
-        if let Some(cover_url) = book.cover_url.as_deref() {
-            let _ = self.delete_cover_cache("public", cover_url).await;
-        }
-        if let Some(cover_url) = book.custom_cover_url.as_deref() {
-            if book.cover_url.as_deref() != Some(cover_url) {
-                let _ = self.delete_cover_cache("public", cover_url).await;
-            }
+                .await
+                .is_err();
         }
         if let Some(toc_url) = &book.toc_url {
             if !toc_url.is_empty() {
-                let _ = self.delete_chapter_list_cache(user_ns, toc_url).await;
+                failed |= self
+                    .delete_chapter_list_cache(user_ns, toc_url)
+                    .await
+                    .is_err();
             }
         }
         self.clear_book_variables(&book.book_url, &chapter_urls);
-        Ok(())
+        if failed {
+            Err(AppError::Internal(anyhow::anyhow!(
+                "部分书籍缓存未清理"
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn clear_book_cover_cache(
+        &self,
+        book: &Book,
+    ) -> Result<(), AppError> {
+        let mut failed = false;
+        if let Some(cover_url) = book.cover_url.as_deref() {
+            failed |= self.delete_cover_cache("public", cover_url).await.is_err();
+        }
+        if let Some(cover_url) = book.custom_cover_url.as_deref() {
+            if book.cover_url.as_deref() != Some(cover_url) {
+                failed |= self.delete_cover_cache("public", cover_url).await.is_err();
+            }
+        }
+        if failed {
+            Err(AppError::Internal(anyhow::anyhow!(
+                "部分书籍封面缓存未清理"
+            )))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -6974,6 +7422,90 @@ mod tests {
     fn keeps_ordinary_source_content() {
         let content = "<p>他抬头看向远处的星空。</p><p>正文</p>";
         assert_eq!(strip_leading_content_title(content, None), content);
+    }
+
+    /// `class="subtitle"` 只是含 title 字样，不是章节名，不能按标题剥。
+    #[test]
+    fn keeps_subtitle_class_block() {
+        let content = "<p class=\"subtitle\">引子</p><p>正文</p>";
+        assert_eq!(strip_leading_content_title(content, None), content);
+    }
+
+    /// 番茄系模板把标题包成 `<header><div class="tt-title">…</div></header>`：
+    /// 外层容器没有标题类名，旧实现只认 `<p>`/`<hN>`，整块被留在正文里，
+    /// 阅读页上「大标题 + 正文开头再来一行标题」。
+    #[test]
+    fn strips_header_title_block_from_source_content() {
+        let content = "<header><div class=\"tt-title\">第60章 灵识，莲花丹炉</div></header>\
+                       <article><p idx=\"0\">正文</p></article>";
+        assert_eq!(
+            strip_leading_content_title(content, Some("第60章 灵识，莲花丹炉")),
+            "<article><p idx=\"0\">正文</p></article>",
+        );
+    }
+
+    /// 同名嵌套容器：`.con@html` 常见的 `<div class="con"><div class="tt-title">…`
+    /// 如果只找第一个 `</div>`，会把内层标题的闭合标签当成外层结尾。
+    #[test]
+    fn strips_title_nested_in_same_tag_container() {
+        let content = "<div class=\"con\"><div class=\"tt-title\">第60章 灵识，莲花丹炉</div>\
+                       <p>正文</p></div>";
+        assert_eq!(
+            strip_leading_content_title(content, Some("第60章 灵识，莲花丹炉")),
+            "<div class=\"con\"><p>正文</p></div>",
+        );
+        assert_eq!(
+            strip_leading_content_title(content, None),
+            "<div class=\"con\"><p>正文</p></div>",
+        );
+
+        let deeper = "<div class=\"con\"><div class=\"wrap\">\
+                      <div class=\"tt-title\">第60章 灵识，莲花丹炉</div>\
+                      <p>正文</p></div></div>";
+        assert_eq!(
+            strip_leading_content_title(deeper, Some("第60章 灵识，莲花丹炉")),
+            "<div class=\"con\"><div class=\"wrap\"><p>正文</p></div></div>",
+        );
+    }
+
+    /// 没有章节标题可比较时（Web 端/老前端），标题类名 + 「第 X 章」外观仍要能剥。
+    #[test]
+    fn strips_title_class_block_without_chapter_title() {
+        assert_eq!(
+            strip_leading_content_title(
+                "<div class=\"tt-title\">第60章 灵识，莲花丹炉</div><p>正文</p>",
+                None,
+            ),
+            "<p>正文</p>",
+        );
+        assert_eq!(
+            strip_leading_content_title(
+                "<header><div class=\"chapter-title\">第60章 灵识，莲花丹炉</div></header><p>正文</p>",
+                None,
+            ),
+            "<p>正文</p>",
+        );
+    }
+
+    /// 容器里标题后面还有正文段落：只剥标题块，不能把整块容器带走。
+    #[test]
+    fn keeps_container_body_after_stripping_the_title() {
+        let content = "<header><div class=\"tt-title\">第60章 灵识，莲花丹炉</div>\
+                       <p>第一段正文</p></header><p>第二段</p>";
+        assert_eq!(
+            strip_leading_content_title(content, Some("第60章 灵识，莲花丹炉")),
+            "<header><p>第一段正文</p></header><p>第二段</p>",
+        );
+    }
+
+    /// 标题块里带图片（少见，但存在）时不能按标题整块删掉，否则会丢图。
+    #[test]
+    fn keeps_title_like_block_that_contains_media() {
+        let content = "<div class=\"tt-title\">第60章 灵识，莲花丹炉<img src=\"cover.png\"></div><p>正文</p>";
+        assert_eq!(
+            strip_leading_content_title(content, Some("第60章 灵识，莲花丹炉")),
+            content,
+        );
     }
 
     /// 正文规则把标题一起交回来时，开头那行是纯文本而不是 HTML 标题块。

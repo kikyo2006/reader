@@ -9,24 +9,29 @@ use crate::service::local_pdf_book::{
     is_local_pdf_origin, is_local_pdf_url, MAX_PDF_UPLOAD_BYTES,
 };
 use crate::service::local_txt_book::{
-    is_local_txt_origin, is_local_txt_url, LOCAL_TXT_ORIGIN, MAX_TXT_UPLOAD_BYTES,
+    is_local_txt_origin, is_local_txt_url, RebuiltTxtToc, TxtTocRule, LOCAL_TXT_ORIGIN,
+    MAX_TXT_UPLOAD_BYTES,
 };
+use crate::service::local_txt_default_rules::default_txt_toc_rules;
 use crate::util::text::{normalize_source_url, repair_encoded_url};
-use futures::stream::FuturesUnordered;
-use futures::StreamExt;
+use futures::stream::{self, FuturesUnordered, StreamExt};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
 use tokio::task::JoinSet;
+use tokio::fs;
 
 const MAX_AVAILABLE_RESULT_LIMIT: usize = 100;
 const DEFAULT_AVAILABLE_CONCURRENT_COUNT: usize = 16;
 const MAX_AVAILABLE_CONCURRENT_COUNT: usize = 20;
+const DELETE_LOCAL_FILE_CONCURRENCY: usize = 8;
+const SEARCH_SOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// 达到候选软上限后停止派发新的书源，已派发书源的结果完整返回。
 /// `lastIndex` 始终停在完整书源边界，客户端通过 `hasMore` 继续扫描。
 const AVAILABLE_SOURCE_SSE_SCAN_SOFT_LIMIT: usize = 60;
@@ -448,6 +453,21 @@ pub struct AvailableBookSourceResponse {
     last_index: i32,
     has_more: bool,
     has_errors: bool,
+}
+
+/// 换源时是否需要清掉同一 bookUrl 下的章节缓存。
+///
+/// 正文缓存目录/文件按 `bookUrl + chapterUrl` 落盘，不包含 origin。两个书源规则
+/// 指向同站、同书、同章节时，bookUrl 和 chapterUrl 都相同；如果只比较 bookUrl，
+/// 换源后新源会继续读到旧源正文。因此在 bookUrl 不变、origin 变化时必须重置缓存。
+fn should_reset_chapter_cache_for_source_switch(
+    old_book_url: &str,
+    new_book_url: &str,
+    old_origin: &str,
+    new_origin: &str,
+) -> bool {
+    old_book_url == new_book_url
+        && source_identity_url(old_origin) != source_identity_url(new_origin)
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1388,6 +1408,240 @@ pub async fn upload_pdf_book(
     ))
 }
 
+struct LocalBookFolderEntry {
+    path: PathBuf,
+    relative: String,
+}
+
+async fn collect_local_book_folder_entries(
+    root: &Path,
+) -> Result<Vec<LocalBookFolderEntry>, AppError> {
+    let mut dirs = vec![root.to_path_buf()];
+    let mut files = Vec::new();
+    let mut visited_dirs = HashSet::new();
+    while let Some(dir) = dirs.pop() {
+        let visit_key = fs::canonicalize(&dir)
+            .await
+            .unwrap_or_else(|_| dir.clone());
+        if !visited_dirs.insert(visit_key) {
+            continue;
+        }
+        let mut entries = match fs::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(error) if dir == root => return Err(AppError::Internal(error.into())),
+            Err(_) => continue,
+        };
+        loop {
+            let entry = match entries.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) | Err(_) => break,
+            };
+            let file_type = match entry.file_type().await {
+                Ok(file_type) => file_type,
+                Err(_) => continue,
+            };
+            if file_type.is_dir() {
+                dirs.push(entry.path());
+                continue;
+            }
+            if !file_type.is_file() || local_book_extension(&entry.path()).is_none() {
+                continue;
+            }
+            if files.len() >= MAX_LOCAL_BOOK_FOLDER_FILES {
+                return Err(AppError::BadRequest(format!(
+                    "文件夹内可导入文件超过 {MAX_LOCAL_BOOK_FOLDER_FILES} 个"
+                )));
+            }
+            let relative = relative_local_book_path(root, &entry.path())
+                .ok_or_else(|| AppError::BadRequest("文件路径包含非 UTF-8 字符".to_string()))?;
+            files.push(LocalBookFolderEntry {
+                path: entry.path(),
+                relative,
+            });
+        }
+    }
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(files)
+}
+
+const MAX_LOCAL_BOOK_FOLDER_FILES: usize = 5_000;
+
+fn relative_local_book_path(root: &Path, path: &Path) -> Option<String> {
+    path.strip_prefix(root)
+        .ok()?
+        .components()
+        .map(|component| component.as_os_str().to_str())
+        .collect::<Option<Vec<_>>>()
+        .map(|parts| parts.join("/"))
+}
+
+#[cfg(test)]
+mod local_book_folder_tests {
+    use super::{local_book_extension, relative_local_book_path};
+    use std::path::Path;
+
+    #[test]
+    fn relative_identity_keeps_subdirectory_in_stable_form() {
+        let root = Path::new("/library");
+        let file = Path::new("/library/作者/小说.txt");
+        assert_eq!(
+            relative_local_book_path(root, file).as_deref(),
+            Some("作者/小说.txt")
+        );
+    }
+
+    #[test]
+    fn folder_listing_accepts_supported_extensions_case_insensitively() {
+        assert_eq!(local_book_extension(Path::new("book.TXT")), Some("txt"));
+        assert_eq!(local_book_extension(Path::new("book.ePub")), Some("epub"));
+        assert_eq!(local_book_extension(Path::new("book.pdf")), Some("pdf"));
+        assert_eq!(local_book_extension(Path::new("book.md")), None);
+    }
+}
+
+fn local_book_extension(path: &Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("txt") => Some("txt"),
+        Some("epub") => Some("epub"),
+        Some("pdf") => Some("pdf"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportLocalBookFolderFile {
+    path: String,
+    book: Option<Book>,
+    error: Option<String>,
+}
+
+/// 桌面端一次导入整个文件夹。
+///
+/// 列表与导入在同一命令内完成，前端不能伪造清单里的相对路径，也不会把
+/// 同一目录重复枚举后再导入。单个文件失败不阻断后续文件。
+#[tauri::command]
+pub async fn import_local_book_folder(
+    state: tauri::State<'_, AppState>,
+    path: String,
+) -> Result<ApiResponse<Vec<ImportLocalBookFolderFile>>, AppError> {
+    let user_ns = "default";
+    let root = PathBuf::from(path);
+    if !root.is_dir() {
+        return Err(AppError::BadRequest("所选路径不是文件夹".to_string()));
+    }
+    let files = collect_local_book_folder_entries(&root).await?;
+    if files.is_empty() {
+        return Err(AppError::BadRequest(
+            "所选文件夹中没有 TXT、EPUB 或 PDF 文件".to_string(),
+        ));
+    }
+
+    let mut results = Vec::with_capacity(files.len());
+    for file in files {
+        let path = file.relative.clone();
+        let result = import_local_book_from_path(
+            &state,
+            &user_ns,
+            &file.path,
+            Some(&file.relative),
+        )
+        .await;
+        match result {
+            Ok(book) => results.push(ImportLocalBookFolderFile {
+                path,
+                book: Some(book),
+                error: None,
+            }),
+            Err(error) => results.push(ImportLocalBookFolderFile {
+                path,
+                book: None,
+                error: Some(error.to_string()),
+            }),
+        }
+    }
+    Ok(ApiResponse::ok(results))
+}
+
+async fn import_local_book_from_path(
+    state: &AppState,
+    user_ns: &str,
+    path: &Path,
+    identity: Option<&str>,
+) -> Result<Book, AppError> {
+    let extension = local_book_extension(&path)
+        .ok_or_else(|| AppError::BadRequest("只支持导入 TXT、EPUB 或 PDF 文件".to_string()))?;
+    let limit = match extension {
+        "txt" => MAX_TXT_UPLOAD_BYTES,
+        "epub" => MAX_EPUB_UPLOAD_BYTES,
+        "pdf" => MAX_PDF_UPLOAD_BYTES,
+        _ => unreachable!(),
+    };
+    let size = fs::metadata(&path)
+        .await
+        .map_err(|error| AppError::Internal(error.into()))?
+        .len();
+    if size > limit as u64 {
+        return Err(AppError::BadRequest(format!(
+            "{} 文件不能超过 {}MB",
+            extension.to_ascii_uppercase(),
+            limit / 1024 / 1024
+        )));
+    }
+    let bytes = fs::read(&path)
+        .await
+        .map_err(|error| AppError::Internal(error.into()))?;
+    if bytes.len() > limit {
+        return Err(AppError::BadRequest(format!(
+            "{} 文件不能超过 {}MB",
+            extension.to_ascii_uppercase(),
+            limit / 1024 / 1024
+        )));
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| AppError::BadRequest("文件名无效".to_string()))?;
+    let parsed = match extension {
+        "txt" => state
+            .local_txt_book_service
+            .import_txt_book_with_identity(user_ns, file_name, identity, &bytes)
+            .await,
+        "epub" => state
+            .local_epub_book_service
+            .import_epub_book_with_identity(user_ns, file_name, identity, &bytes)
+            .await,
+        "pdf" => state
+            .local_pdf_book_service
+            .import_pdf_book_with_identity(user_ns, file_name, identity, &bytes)
+            .await,
+        _ => unreachable!(),
+    };
+    let book = match parsed {
+        Ok(book) => book,
+        Err(error) => return Err(error),
+    };
+    let parsed_book = book.clone();
+    match state.book_service.save_book(user_ns, book).await {
+        Ok(saved) => Ok(saved),
+        Err(error) => {
+            let _ = cleanup_local_book_files(
+                state,
+                user_ns,
+                std::slice::from_ref(&parsed_book),
+                |_, _| {},
+            )
+            .await;
+            Err(error)
+        }
+    }
+}
+
 /// `save_book` 的共享实现 (Tauri command 与 Web HTTP handler 共用)。
 ///
 /// 这里的每一段都不是"顺手加的校验": 书源候选按启用列表过滤、缺 `tocUrl`
@@ -1568,6 +1822,12 @@ pub async fn set_book_source(
         .book_service
         .get_shelf_book(&user_ns, &old_book_url)
         .await?;
+    // 书架记录里的 origin 才是旧源；没有书架记录时旧源未知，按空 origin 处理，
+    // 这样同 URL 下若残留旧缓存也会被清掉。
+    let old_origin = shelf_book
+        .as_ref()
+        .map(|book| book.origin.clone())
+        .unwrap_or_default();
     let mut updated = match shelf_book {
         Some(b) => b,
         None => {
@@ -1593,42 +1853,22 @@ pub async fn set_book_source(
         .await?
         .ok_or_else(|| AppError::BadRequest("书源不存在".to_string()))?;
 
-    // 旧目录地址要在清空 toc_url 之前记下：换源后用它读取旧章节列表，
-    // 把已经下载的正文按新源章节地址重映射。
-    let old_toc_url = updated
-        .toc_url
-        .clone()
-        .filter(|url| !url.trim().is_empty())
-        .unwrap_or_else(|| old_book_url.clone());
-    let mut old_chapters = state
-        .book_service
-        .load_chapter_list_cache(&user_ns, &old_toc_url)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    if old_chapters.is_empty() {
-        // 目录缓存可能已被清理，但缓存清单里仍保留章节地址与标题；
-        // 用清单兜底，换源后才知道该把哪些正文改名。
-        if let Ok(Some(manifest)) = state
+    // 两个书源规则可能指向同一站点、同一本书、同一章节地址，此时 bookUrl 和
+    // 章节地址都完全相同，正文缓存键（bookUrl + chapterUrl）不能区分来源。
+    // 如果这次换源只是换了 origin 而 bookUrl 没变，必须在写入新书架记录前清掉
+    // 旧源的章节缓存，否则新源会继续命中旧源正文。
+    if should_reset_chapter_cache_for_source_switch(
+        &old_book_url,
+        &new_book_url,
+        &old_origin,
+        &new_source.book_source_url,
+    ) {
+        // 先中断该书的整书缓存任务，否则任务可能在目录删掉后继续把旧源正文写回来。
+        cancel_cache_tasks_for_books(&[old_book_url.clone()]);
+        state
             .book_service
-            .load_cache_manifest(&user_ns, &old_book_url)
-            .await
-        {
-            old_chapters = manifest
-                .chapters
-                .into_iter()
-                // 只把确实缓存过的章节作为迁移候选，避免历史残留条目乱搬正文。
-                .filter(|chapter| chapter.cached)
-                .map(|chapter| BookChapter {
-                    title: chapter.title,
-                    url: chapter.url,
-                    index: chapter.index,
-                    is_volume: chapter.is_volume,
-                    ..BookChapter::default()
-                })
-                .collect();
-        }
+            .delete_book_cache(&user_ns, &old_book_url)
+            .await?;
     }
 
     updated.book_url = new_book_url.clone();
@@ -1679,51 +1919,20 @@ pub async fn set_book_source(
     }
 
     let saved = state.book_service.save_book(&user_ns, updated).await?;
-    // 与手机端一致：换源后旧缓存目录整体移到新 bookUrl 下，缓存跟随书走。
-    // bookUrl 未变时无需搬目录，正文仍在这本书自己的缓存目录里。
-    // 旧目录缓存缺失时无法知道旧章节地址，搬过去只会变成不可命中的垃圾文件，
-    // 因此保持原目录不动，交给孤儿缓存回收。
-    let cache_ready = if old_book_url == saved.book_url {
-        true
-    } else if old_chapters.is_empty() {
-        false
-    } else {
-        state
-            .book_service
-            .move_book_cache(
-                &user_ns,
-                &old_book_url,
-                &saved.book_url,
-                &saved.origin,
-                saved.origin_name.as_deref(),
-            )
-            .await
-    };
-    // 正文按章节地址落盘；换源后章节地址通常全变，必须像手机端的
-    // remapContentCache 那样改名，否则缓存虽在却一章都命中不了。
-    if cache_ready && !old_chapters.is_empty() {
-        let new_toc_url = saved
-            .toc_url
-            .clone()
-            .filter(|url| !url.trim().is_empty())
-            .unwrap_or_else(|| saved.book_url.clone());
-        if let Ok(new_chapters) = state
-            .book_service
-            .get_chapter_list(&user_ns, &new_source, &new_toc_url)
-            .await
-        {
-            let moved = state
-                .book_service
-                .remap_chapter_cache(&user_ns, &saved.book_url, &old_chapters, &new_chapters)
-                .await;
-            if moved > 0 {
-                tracing::info!("换源重映射章节缓存 {moved} 章: {}", saved.book_url);
-            }
-        }
-    }
+    // 换源**不迁移、不重映射旧源的正文缓存**（issue #61）。
+    //
+    // 正文缓存是按「bookUrl + 章节地址」落盘的，旧源的章节地址只属于旧源；
+    // 早先这里会把旧缓存目录搬到新 bookUrl 下，再按标题把文件改名到新源的
+    // 章节地址，本意是「已下载的章节换源后还能接着读」。实际效果却是：新源
+    // 目录下的每一次缓存命中读到的都是**旧源**的正文 —— 换源后正文毫无变化，
+    // 用户必须逐章点「刷新」才会重新抓取；旧源本身返回的是登录提示/防盗页时，
+    // 那段错误文本还会跟着标题一路搬到新源，切多少个源看到的都是同一页。
+    //
+    // 缓存退役后留在旧 bookUrl 的目录里：如果用户切回旧源，章节地址重新对上，
+    // 仍可继续离线阅读；没有人认领时由 `clean_orphan_chapter_caches` 回收。
+    // 例外：bookUrl 相同、仅 origin 变化时，旧目录就是新目录，已在上文提前清空。
     if old_book_url != saved.book_url {
-        // 只移除旧书架记录。旧缓存目录要么已经改名到新 bookUrl，要么因目标
-        // 已存在而原样保留；这里绝不能走 delete_book 的连带清理去删文件。
+        // 只移除旧书架记录，旧缓存目录原样保留（见上）。
         if let Err(err) = state
             .book_service
             .remove_book_record(&user_ns, &old_book_url)
@@ -1731,7 +1940,8 @@ pub async fn set_book_source(
         {
             tracing::warn!("换源后移除旧书架记录失败: {err}");
         }
-    }    // 换源后为「新书 URL」预置一份可读书源缓存, 包含换源前已知的全部候选。
+    }
+    // 换源后为「新书 URL」预置一份可读书源缓存, 包含换源前已知的全部候选。
     // 否则新书第一次打开换源面板只会触发全新扫描: 热门书可能因部分源搜到
     // 但漏掉发起方源自身被前端过滤, 导致「从 A 换到 B 后 B 看到的不含 A」。
     // 用同一作品的候选集(去重、剔除当前源)预填, 让换源可立即双向看到。
@@ -1768,7 +1978,7 @@ pub async fn delete_book(
     if !deleted {
         return Err(AppError::BadRequest("书架书籍不存在".to_string()));
     }
-    cleanup_local_book_files(&state, &user_ns, &removed_books).await;
+    let _ = cleanup_local_book_files(&state, &user_ns, &removed_books, |_, _| {}).await;
     Ok(ApiResponse::ok(serde_json::json!("删除书籍成功")))
 }
 
@@ -1779,9 +1989,89 @@ pub async fn delete_books(
 ) -> Result<ApiResponse<Value>, AppError> {
     let user_ns = "default";
     let removed_books = find_matching_books(&state, &user_ns, &req).await?;
-    let count = state.book_service.delete_books(&user_ns, req).await?;
-    cleanup_local_book_files(&state, &user_ns, &removed_books).await;
+    let (count, _, _) = state
+        .book_service
+        .delete_books(&user_ns, req, |_stage, _current, _total, _failed| {})
+        .await?;
+    let _ = cleanup_local_book_files(&state, &user_ns, &removed_books, |_, _| {}).await;
     Ok(ApiResponse::ok(serde_json::json!({"deleted": count})))
+}
+
+#[tauri::command]
+pub async fn delete_books_with_progress(
+    state: tauri::State<'_, AppState>,
+    req: Vec<Book>,
+    on_progress: tauri::ipc::Channel<serde_json::Value>,
+) -> Result<ApiResponse<Value>, AppError> {
+    let user_ns = "default";
+    let (_, removed_books, cache_cleanup_failed) = state
+        .book_service
+        .delete_books_with_removed_books(&user_ns, req, |stage, current, total, failed| {
+            send_delete_progress(
+                &on_progress,
+                stage,
+                current,
+                total,
+                failed,
+            );
+        }, |removed| {
+            let _ = on_progress.send(serde_json::json!({
+                "stage": "removed",
+                "current": removed.len(),
+                "total": removed.len(),
+                "failed": 0,
+                "removedUrls": removed.iter().map(|book| book.book_url.clone()).collect::<Vec<_>>(),
+            }));
+        })
+        .await?;
+    let deleted = removed_books.len();
+    let stage_total = removed_books.len();
+    if stage_total > 0 {
+        send_delete_progress(
+            &on_progress,
+            "files",
+            0,
+            stage_total,
+            0,
+        );
+    }
+    let file_cleanup_failed = cleanup_local_book_files(
+        &state,
+        &user_ns,
+        &removed_books,
+        |current, total| {
+            send_delete_progress(&on_progress, "files", current, total, 0);
+        },
+    )
+    .await;
+    send_delete_progress(
+        &on_progress,
+        "done",
+        deleted,
+        stage_total,
+        (cache_cleanup_failed + file_cleanup_failed).min(deleted),
+    );
+    Ok(ApiResponse::ok(serde_json::json!({
+        "deleted": deleted,
+        "removedUrls": removed_books.iter().map(|book| book.book_url.clone()).collect::<Vec<_>>(),
+        "cacheCleanupFailed": cache_cleanup_failed,
+        "fileCleanupFailed": file_cleanup_failed,
+    })))
+}
+
+fn send_delete_progress(
+    channel: &tauri::ipc::Channel<serde_json::Value>,
+    stage: &str,
+    current: usize,
+    total: usize,
+    failed: usize,
+) {
+    let _ = channel.send(serde_json::json!({
+        "stage": stage,
+        "current": current,
+        "total": total,
+        "failed": failed,
+    }));
 }
 
 /// `save_book_progress` 的共享实现 (Tauri command 与 Web HTTP handler 共用)。
@@ -2718,6 +3008,7 @@ pub async fn search_book_multi_sse(
 
         let mut idx = last_index + 1;
         let mut last_idx = last_index;
+        let mut completed = std::collections::BTreeSet::new();
         // 当前书源页是否还有任何书源返回了结果。legado 用同一口径判断
         // 「滚动到底还能不能再拉一页」：只要本页有源返回非空，就让客户端
         // 继续请求下一页；下一页全空时自然停止。
@@ -2743,9 +3034,13 @@ pub async fn search_book_multi_sse(
                 let cur_idx = idx;
                 let user_ns_value = user_ns;
                 tasks.push(tokio::spawn(async move {
-                    let res = svc
-                        .search_book(&user_ns_value, &source, &k, search_page)
-                        .await;
+                    let res = search_source_timeout_result(
+                        tokio::time::timeout(
+                            SEARCH_SOURCE_TIMEOUT,
+                            svc.search_book(&user_ns_value, &source, &k, search_page),
+                        )
+                        .await,
+                    );
                     (cur_idx, source.book_source_name, res)
                 }));
                 idx += 1;
@@ -2759,9 +3054,8 @@ pub async fn search_book_multi_sse(
             if let Some(res) = next {
                 match res {
                     Ok((cur_idx, _source_name, Ok(list))) => {
-                        // 任务完成顺序与书源下标无关, 不能直接覆盖: 先完成的
-                        // 大下标会被后完成的小下标改回去, 前端续搜就会重复扫。
-                        last_idx = last_idx.max(cur_idx);
+                        completed.insert(cur_idx);
+                        last_idx = contiguous_search_cursor(last_idx, &completed, sources.len() as i32);
                         if !list.is_empty() {
                             page_has_results = true;
                             let payload = serde_json::json!({"event": "data", "lastIndex": cur_idx, "data": list});
@@ -2769,9 +3063,11 @@ pub async fn search_book_multi_sse(
                         }
                     }
                     Ok((cur_idx, _source_name, Err(e))) => {
-                        last_idx = last_idx.max(cur_idx);
+                        completed.insert(cur_idx);
+                        last_idx = contiguous_search_cursor(last_idx, &completed, sources.len() as i32);
                         tracing::error!("search_book error from {}: {:?}", _source_name, e);
                     }
+                    Err(e) if e.is_cancelled() => {}
                     Err(e) => {
                         tracing::error!("task join error: {:?}", e);
                     }
@@ -2784,7 +3080,7 @@ pub async fn search_book_multi_sse(
         let _ = on_event.send(serde_json::json!({
             "event": "end",
             "lastIndex": last_idx,
-            "hasMore": (idx as usize) < sources.len(),
+            "hasMore": (idx as usize) < sources.len() || !tasks.is_empty(),
             "hasMorePages": page_has_results
         }));
     });
@@ -3433,6 +3729,27 @@ fn json_end(last_index: i32) -> Value {
     serde_json::json!({"event": "end", "lastIndex": last_index})
 }
 
+fn search_source_timeout_result<T>(
+    result: Result<Result<T, AppError>, tokio::time::error::Elapsed>,
+) -> Result<T, AppError> {
+    match result {
+        Ok(result) => result,
+        Err(_) => Err(AppError::BadRequest("书源搜索超时".to_string())),
+    }
+}
+
+fn contiguous_search_cursor(
+    previous: i32,
+    completed: &std::collections::BTreeSet<i32>,
+    source_count: i32,
+) -> i32 {
+    let mut cursor = previous;
+    while cursor + 1 < source_count && completed.contains(&(cursor + 1)) {
+        cursor += 1;
+    }
+    cursor
+}
+
 fn json_msg(msg: &str) -> Value {
     serde_json::json!({"event": "data", "msg": msg})
 }
@@ -3598,8 +3915,225 @@ fn merge_book(target: &mut Book, info: Book) {
 }
 
 #[tauri::command]
-pub async fn get_txt_toc_rules() -> Result<ApiResponse<Vec<serde_json::Value>>, AppError> {
-    Ok(ApiResponse::ok(vec![]))
+pub async fn get_txt_toc_rules(
+    state: tauri::State<'_, AppState>,
+) -> Result<ApiResponse<Vec<TxtTocRule>>, AppError> {
+    let mut rules = state
+        .json_document_service
+        .read_list::<TxtTocRule>("settings", "txt_toc_rules.json")
+        .await?;
+    if rules.is_empty() {
+        rules = default_txt_toc_rules();
+        state
+            .json_document_service
+            .write_list("settings", "txt_toc_rules.json", &rules)
+            .await?;
+    }
+    // 旧版本会把负数内置 id 当新规则并反复插入；读取时按规则内容去重，
+    // 并把遗留的 id=0 转成唯一正数 id，避免同一个开关再次分裂成两条规则。
+    if normalize_txt_toc_rules(&mut rules) {
+        state
+            .json_document_service
+            .write_list("settings", "txt_toc_rules.json", &rules)
+            .await?;
+    }
+    rules.sort_by_key(|rule| rule.order);
+    Ok(ApiResponse::ok(rules))
+}
+
+#[tauri::command]
+pub async fn save_txt_toc_rule(
+    state: tauri::State<'_, AppState>,
+    mut rule: TxtTocRule,
+) -> Result<ApiResponse<TxtTocRule>, AppError> {
+    if rule.name.trim().is_empty() {
+        return Err(AppError::BadRequest("规则名称不能为空".to_string()));
+    }
+    rule.name = rule.name.trim().to_string();
+    rule.rule = rule.rule.trim().to_string();
+    let mut rules = state
+        .json_document_service
+        .read_list::<TxtTocRule>("settings", "txt_toc_rules.json")
+        .await?;
+    let saved = upsert_txt_toc_rule(&mut rules, rule);
+    state
+        .json_document_service
+        .write_list("settings", "txt_toc_rules.json", &rules)
+        .await?;
+    Ok(ApiResponse::ok(saved))
+}
+
+fn dedup_txt_toc_rules(rules: &mut Vec<TxtTocRule>) {
+    let mut seen_rules = std::collections::HashSet::new();
+    // 保留最后一次保存的状态。旧数据里 id=0 的启用副本通常在前，
+    // 后续真正保存过开关的正数 id 副本在后；保留第一条会把关闭状态丢掉。
+    rules.reverse();
+    rules.retain(|rule| {
+        seen_rules.insert(txt_toc_rule_key(rule))
+    });
+    rules.reverse();
+}
+
+fn txt_toc_rule_key(rule: &TxtTocRule) -> (String, String, String) {
+    (rule.name.clone(), rule.rule.clone(), rule.example.clone())
+}
+
+fn same_txt_toc_rule(left: &TxtTocRule, right: &TxtTocRule) -> bool {
+    left.name == right.name && left.rule == right.rule && left.example == right.example
+}
+
+fn next_txt_toc_rule_id(rules: &[TxtTocRule]) -> i64 {
+    rules
+        .iter()
+        .map(|item| item.id)
+        .filter(|id| *id > 0)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+        .max(1)
+}
+
+fn normalize_txt_toc_rules(rules: &mut Vec<TxtTocRule>) -> bool {
+    let rules_before_dedup = rules.len();
+    dedup_txt_toc_rules(rules);
+    let mut changed = rules.len() != rules_before_dedup;
+    let mut next_id = rules
+        .iter()
+        .map(|item| item.id)
+        .filter(|id| *id > 0)
+        .max()
+        .unwrap_or(0);
+    for rule in rules.iter_mut().filter(|rule| rule.id == 0) {
+        next_id = next_id.saturating_add(1).max(1);
+        rule.id = next_id;
+        changed = true;
+    }
+    changed
+}
+
+fn upsert_txt_toc_rule(rules: &mut Vec<TxtTocRule>, mut rule: TxtTocRule) -> TxtTocRule {
+    normalize_txt_toc_rules(rules);
+    // 手机端内置规则的 id 是负数，必须保留并原位更新。
+    // 只有 0 表示“尚未分配 id 的新规则”。
+    if rule.id == 0 {
+        // 旧数据可能留下 id=0 的既有规则。前端编辑这种规则时仍会传 id=0，
+        // 若直接分配新 id 会插入重复项；内容相同则原位更新归一化后的记录。
+        if let Some(existing) = rules
+            .iter()
+            .find(|item| same_txt_toc_rule(item, &rule))
+        {
+            rule.id = existing.id;
+            if rule.order <= 0 {
+                rule.order = existing.order;
+            }
+        } else {
+            rule.id = next_txt_toc_rule_id(rules);
+        }
+    }
+    if rule.order <= 0 {
+        rule.order = rules.iter().map(|item| item.order).max().unwrap_or(0) + 1;
+    }
+    if let Some(existing) = rules.iter_mut().find(|item| item.id == rule.id) {
+        *existing = rule.clone();
+    } else {
+        rules.push(rule.clone());
+    }
+    rule
+}
+
+#[tauri::command]
+pub async fn delete_txt_toc_rule(
+    state: tauri::State<'_, AppState>,
+    id: i64,
+) -> Result<ApiResponse<()>, AppError> {
+    let mut rules = state
+        .json_document_service
+        .read_list::<TxtTocRule>("settings", "txt_toc_rules.json")
+        .await?;
+    rules.retain(|rule| rule.id != id);
+    state
+        .json_document_service
+        .write_list("settings", "txt_toc_rules.json", &rules)
+        .await?;
+    Ok(ApiResponse::ok(()))
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuildLocalTxtTocsResult {
+    pub rebuilt: usize,
+    pub failed: usize,
+    pub metadata_failed: usize,
+}
+
+async fn update_rebuilt_local_txt_metadata(
+    state: &AppState,
+    user_ns: &str,
+    book_url: &str,
+    rebuilt: &RebuiltTxtToc,
+) -> Result<bool, AppError> {
+    let mut updated = false;
+    state
+        .book_service
+        .update_books_in_place(user_ns, |books| {
+            let Some(book) = books.iter_mut().find(|book| book.book_url == book_url) else {
+                return Ok(false);
+            };
+            book.total_chapter_num = Some(rebuilt.chapter_count as i32);
+            book.latest_chapter_title = rebuilt.latest_chapter_title.clone();
+            updated = true;
+            Ok(true)
+        })
+        .await?;
+    Ok(updated)
+}
+
+/// 仅在用户显式刷新单本本地 TXT 时重建目录。规则增删改和启停只保存规则表。
+#[tauri::command]
+pub async fn rebuild_local_txt_tocs(
+    state: tauri::State<'_, AppState>,
+    book_url: String,
+) -> Result<ApiResponse<RebuildLocalTxtTocsResult>, AppError> {
+    let user_ns = "default";
+    let book_url = book_url.trim();
+    if book_url.is_empty() {
+        return Err(AppError::BadRequest("bookUrl required".to_string()));
+    }
+    if !is_local_txt_url(book_url) {
+        return Err(AppError::BadRequest("bookUrl 不是本地 TXT 书籍".to_string()));
+    }
+    let book_url = repair_encoded_url(book_url);
+    let rebuilt_toc = state
+        .local_txt_book_service
+        .rebuild_chapters_with_current_rules(user_ns, &book_url)
+        .await?;
+    if rebuilt_toc.chapter_count == 0 {
+        return Ok(ApiResponse::ok(RebuildLocalTxtTocsResult {
+            rebuilt: 0,
+            failed: 1,
+            metadata_failed: 0,
+        }));
+    }
+    match update_rebuilt_local_txt_metadata(&state, user_ns, &book_url, &rebuilt_toc).await {
+        Ok(true) => Ok(ApiResponse::ok(RebuildLocalTxtTocsResult {
+            rebuilt: 1,
+            failed: 0,
+            metadata_failed: 0,
+        })),
+        Ok(false) => Ok(ApiResponse::ok(RebuildLocalTxtTocsResult {
+            rebuilt: 1,
+            failed: 0,
+            metadata_failed: 1,
+        })),
+        Err(error) => {
+            tracing::warn!(book_url = %book_url, "failed to update local txt metadata: {error}");
+            Ok(ApiResponse::ok(RebuildLocalTxtTocsResult {
+                rebuilt: 1,
+                failed: 0,
+                metadata_failed: 1,
+            }))
+        }
+    }
 }
 
 async fn find_matching_books(
@@ -3618,46 +4152,63 @@ async fn find_matching_books(
         .collect())
 }
 
-async fn cleanup_local_book_files(state: &AppState, user_ns: &str, books: &[Book]) {
-    for book in books {
-        if is_local_txt_origin(&book.origin) || is_local_txt_url(&book.book_url) {
-            if let Err(err) = state
-                .local_txt_book_service
-                .delete_book_files(user_ns, &book.book_url)
-                .await
-            {
-                tracing::warn!(
-                    "failed to delete local txt book files for {}: {:?}",
-                    book.book_url,
-                    err
-                );
+async fn cleanup_local_book_files(
+    state: &AppState,
+    user_ns: &str,
+    books: &[Book],
+    on_progress: impl FnMut(usize, usize),
+) -> usize {
+    let mut on_progress = on_progress;
+    let mut failed = 0usize;
+    let mut completed = 0usize;
+    let total = books.len();
+    let mut cleanup = stream::iter(books.to_vec())
+        .map(|book| {
+            let local_txt = state.local_txt_book_service.clone();
+            let local_epub = state.local_epub_book_service.clone();
+            let local_pdf = state.local_pdf_book_service.clone();
+            let user_ns = user_ns.to_owned();
+            async move {
+                if is_local_txt_origin(&book.origin) || is_local_txt_url(&book.book_url) {
+                    if let Err(err) = local_txt.delete_book_files(&user_ns, &book.book_url).await {
+                        tracing::warn!(
+                            "failed to delete local txt book files for {}: {:?}",
+                            book.book_url,
+                            err
+                        );
+                        return true;
+                    }
+                } else if is_local_epub_origin(&book.origin) || is_local_epub_url(&book.book_url) {
+                    if let Err(err) = local_epub.delete_book_files(&user_ns, &book.book_url).await {
+                        tracing::warn!(
+                            "failed to delete local epub book files for {}: {:?}",
+                            book.book_url,
+                            err
+                        );
+                        return true;
+                    }
+                } else if is_local_pdf_origin(&book.origin) || is_local_pdf_url(&book.book_url) {
+                    if let Err(err) = local_pdf.delete_book_files(&user_ns, &book.book_url).await {
+                        tracing::warn!(
+                            "failed to delete local pdf book files for {}: {:?}",
+                            book.book_url,
+                            err
+                        );
+                        return true;
+                    }
+                }
+                false
             }
-        } else if is_local_epub_origin(&book.origin) || is_local_epub_url(&book.book_url) {
-            if let Err(err) = state
-                .local_epub_book_service
-                .delete_book_files(user_ns, &book.book_url)
-                .await
-            {
-                tracing::warn!(
-                    "failed to delete local epub book files for {}: {:?}",
-                    book.book_url,
-                    err
-                );
-            }
-        } else if is_local_pdf_origin(&book.origin) || is_local_pdf_url(&book.book_url) {
-            if let Err(err) = state
-                .local_pdf_book_service
-                .delete_book_files(user_ns, &book.book_url)
-                .await
-            {
-                tracing::warn!(
-                    "failed to delete local pdf book files for {}: {:?}",
-                    book.book_url,
-                    err
-                );
-            }
+        })
+        .buffer_unordered(DELETE_LOCAL_FILE_CONCURRENCY);
+    while let Some(book_failed) = cleanup.next().await {
+        if book_failed {
+            failed += 1;
         }
+        completed += 1;
+        on_progress(completed, total);
     }
+    failed
 }
 
 fn book_matches_delete_target(shelf_book: &Book, target: &Book) -> bool {
@@ -3892,12 +4443,16 @@ mod tests {
     use super::{
         book_matches_delete_target, build_available_book_source_response,
         cache_count_for_shelf_display, dedup_chapters, fallback_available_book,
-        merge_book, normalized_url_arg,
+        dedup_txt_toc_rules, merge_book, normalize_txt_toc_rules, normalized_url_arg,
+        upsert_txt_toc_rule,
         resolve_cache_start_index, retain_enabled_source_books, run_cache_tasks,
         should_use_available_source_cache, is_current_source_candidate,
         effective_available_result_limit,
+        contiguous_search_cursor,
+        search_source_timeout_result,
         local_book_rename_needs_stats_migration,
         source_identity_url,
+        should_reset_chapter_cache_for_source_switch,
         take_available_source_cached_matches,
         take_available_source_sse_matches, GetAvailableBookSourceRequest,
         SearchCancellationGuard, SEARCH_CANCELLATIONS, SEARCH_CANCEL_REQUESTS,
@@ -3910,6 +4465,123 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    fn txt_rule(id: i64, name: &str, rule: &str, enable: bool) -> crate::service::local_txt_book::TxtTocRule {
+        crate::service::local_txt_book::TxtTocRule {
+            id,
+            name: name.to_string(),
+            rule: rule.to_string(),
+            example: String::new(),
+            enable,
+            order: id.unsigned_abs() as i64,
+        }
+    }
+
+    #[test]
+    fn txt_toc_negative_builtin_id_updates_in_place_when_toggled() {
+        let mut rules = vec![txt_rule(-2, "目录", "^第.+章$", true)];
+
+        let saved = upsert_txt_toc_rule(&mut rules, txt_rule(-2, "目录", "^第.+章$", false));
+
+        assert_eq!(saved.id, -2);
+        assert_eq!(rules.len(), 1);
+        assert!(!rules[0].enable);
+    }
+
+    #[test]
+    fn txt_toc_new_rule_returns_assigned_id() {
+        let mut rules = vec![txt_rule(-2, "内置规则", "^第.+章$", true)];
+
+        let saved = upsert_txt_toc_rule(&mut rules, txt_rule(0, "新规则", "^序章$", true));
+
+        assert_eq!(saved.id, 1);
+        assert!(saved.order > 0);
+        assert_eq!(rules.last().map(|rule| rule.id), Some(saved.id));
+    }
+
+    #[test]
+    fn txt_toc_duplicate_content_keeps_latest_state() {
+        let mut rules = vec![
+            txt_rule(-2, "目录", "^第.+章$", true),
+            txt_rule(27, "目录", "^第.+章$", false),
+            txt_rule(-1, "另一条规则", "^序章$", true),
+        ];
+
+        dedup_txt_toc_rules(&mut rules);
+
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].id, 27);
+        assert!(!rules[0].enable);
+        assert_eq!(rules[1].id, -1);
+    }
+
+    #[test]
+    fn txt_toc_legacy_zero_id_is_normalized_on_read() {
+        let mut rules = vec![
+            txt_rule(0, "数字章节", r"^\d+、.+$", true),
+            txt_rule(-1, "内置规则", "^第一章$", true),
+        ];
+
+        assert!(normalize_txt_toc_rules(&mut rules));
+
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].id, 1);
+        assert!(rules[0].enable);
+        assert!(!normalize_txt_toc_rules(&mut rules));
+    }
+
+    #[test]
+    fn txt_toc_legacy_zero_duplicate_keeps_closed_state() {
+        let mut rules = vec![
+            txt_rule(0, "数字章节", r"^\d+、.+$", true),
+            txt_rule(1, "数字章节", r"^\d+、.+$", false),
+        ];
+
+        assert!(normalize_txt_toc_rules(&mut rules));
+
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].id, 1);
+        assert!(!rules[0].enable);
+    }
+
+    #[test]
+    fn txt_toc_legacy_zero_id_toggle_updates_same_rule() {
+        let mut rules = vec![txt_rule(
+            0,
+            "数字章节",
+            r"^\d+、.+$",
+            true,
+        )];
+
+        let saved = upsert_txt_toc_rule(
+            &mut rules,
+            txt_rule(0, "数字章节", r"^\d+、.+$", false),
+        );
+
+        assert_eq!(saved.id, 1);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].id, 1);
+        assert!(!rules[0].enable);
+    }
+
+    #[tokio::test]
+    async fn timed_out_search_source_is_reported_without_stopping_other_tasks() {
+        let result = tokio::time::timeout(
+            std::time::Duration::ZERO,
+            std::future::pending::<Result<Vec<SearchBook>, AppError>>(),
+        )
+        .await;
+        let error = search_source_timeout_result(result).unwrap_err();
+        assert!(matches!(error, AppError::BadRequest(message) if message == "书源搜索超时"));
+    }
+
+    #[test]
+    fn search_cursor_waits_for_an_earlier_slow_source() {
+        let completed = std::collections::BTreeSet::from([0, 2, 3]);
+        assert_eq!(contiguous_search_cursor(-1, &completed, 5), 0);
+        let completed = std::collections::BTreeSet::from([0, 1, 2, 3]);
+        assert_eq!(contiguous_search_cursor(-1, &completed, 5), 3);
+    }
 
     /// 目录里重复的章节地址必须去重：否则同一章被缓存两次、各计一次进度，
     /// 会出现 `cachedCount > totalChapters`。
@@ -4617,6 +5289,31 @@ mod tests {
         );
         // 非 http(s) 地址保持原样，不做斜杠裁剪（本地书标识等依赖原值）。
         assert_eq!(source_identity_url("local-txt:abc"), "local-txt:abc");
+    }
+
+    /// 同一 bookUrl 换到另一个书源时必须清缓存；bookUrl 不同时旧缓存天然隔离。
+    #[test]
+    fn same_book_url_source_switch_resets_chapter_cache() {
+        assert!(should_reset_chapter_cache_for_source_switch(
+            "https://same.example/book/1",
+            "https://same.example/book/1",
+            "https://source-a.example",
+            "https://source-b.example",
+        ));
+        // 同一书源（即使尾斜杠写法不同）不需要清掉已下载章节。
+        assert!(!should_reset_chapter_cache_for_source_switch(
+            "https://same.example/book/1",
+            "https://same.example/book/1",
+            "https://source-a.example/",
+            "https://source-a.example",
+        ));
+        // bookUrl 变化时新旧缓存目录不同，不能误删旧源缓存。
+        assert!(!should_reset_chapter_cache_for_source_switch(
+            "https://same.example/book/1",
+            "https://same.example/book/2",
+            "https://source-a.example",
+            "https://source-b.example",
+        ));
     }
 
     /// 换源时详情规则没给出目录地址，不能把空串写进书架。
