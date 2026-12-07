@@ -80,5 +80,7 @@ describe('backendErrors localization', () => {
     expect(localizeErrorMessage('正文解析为空, 未写入缓存')).toBe('Nội dung phân tích trống, chưa lưu vào bộ nhớ đệm')
     expect(localizeErrorMessage('书源搜索超时')).toBe('Tìm kiếm nguồn sách quá thời gian')
     expect(localizeErrorMessage('规则名称不能为空')).toBe('Tên quy tắc không được để trống')
+    expect(localizeErrorMessage('本地书籍没有可刷新的书源详情')).toBe('Sách cục bộ không có chi tiết nguồn để làm mới')
+    expect(localizeErrorMessage('远端备份压缩包超过 128 MB')).toBe('Gói sao lưu từ xa vượt quá 128 MB')
   })
 })

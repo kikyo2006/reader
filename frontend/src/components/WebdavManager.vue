@@ -241,6 +241,7 @@ import {
   parseWebdavBackup,
   restoreWebdavBackup,
   type RestorePhase,
+  type RestoreReport,
   type SkippedEntryReport,
 } from '../utils/webdavBackup'
 
@@ -407,8 +408,9 @@ async function restoreRemoteBackup(entry: LegadoWebdavBackupEntry) {
     if (warning && !(await appStore.confirmDialog(warning, { title: t('backup.dataClearedTitle'), danger: true }))) {
       return
     }
-    await restoreWebdavBackup(result.payload, { onPhase: (p) => { phase = p } })
+    const restored = await restoreWebdavBackup(result.payload, { onPhase: (p) => { phase = p } })
     const skipMessage = formatSkipReport(result.skipped, result.skippedLocalBooks)
+      + formatRestoreReport(restored)
     appStore.showToast(
       t('backup.restoreCompleted', { skip: skipMessage }),
       result.skipped.length ? 'warning' : 'success',
@@ -460,6 +462,18 @@ function formatSkipReport(skipped: SkippedEntryReport[], skippedLocalBooks: numb
     parts.push(t('backup.skipLocalBooksReport', { count: skippedLocalBooks }))
   }
   return parts.length ? t('backup.skipPrefix', { parts: parts.join(', ') }) : ''
+}
+
+/** 恢复时本地书的处理结果：正文不在备份中而未写回的数量，以及被移除的失效条目。 */
+function formatRestoreReport(report: RestoreReport) {
+  const parts: string[] = []
+  if (report.skippedLocalBooks > 0) {
+    parts.push(t('backup.restoreSkippedLocal', { count: report.skippedLocalBooks }))
+  }
+  if (report.removedLocalBooks.length > 0) {
+    parts.push(t('backup.restoreRemovedLocal', { count: report.removedLocalBooks.length }))
+  }
+  return parts.length ? `，${parts.join('；')}` : ''
 }
 
 /**
@@ -680,8 +694,9 @@ async function restoreBackup(entry: EntryRow) {
       working.value = false
       return
     }
-    await restoreWebdavBackup(result.payload, { onPhase: (p) => { phase = p } })
+    const restored = await restoreWebdavBackup(result.payload, { onPhase: (p) => { phase = p } })
     const skipMessage = formatSkipReport(result.skipped, result.skippedLocalBooks)
+      + formatRestoreReport(restored)
     appStore.showToast(
       t('backup.restoreCompleted', { skip: skipMessage }),
       result.skipped.length ? 'warning' : 'success',

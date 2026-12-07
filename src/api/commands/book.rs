@@ -2,15 +2,17 @@ use crate::api::commands::{decode_header_file_name, decode_upload_body};
 use crate::api::AppState;
 use crate::error::error::{ApiResponse, AppError};
 use crate::model::{book::Book, book_chapter::BookChapter, book_source::BookSource, cache_manifest::{CacheFailedEntry, CacheManifest}, search::SearchBook};
+use crate::service::book_service::BookService;
 use crate::service::local_epub_book::{
-    is_local_epub_origin, is_local_epub_url, LOCAL_EPUB_ORIGIN, MAX_EPUB_UPLOAD_BYTES,
+    is_local_epub_origin, is_local_epub_url, LocalEpubBookService, LOCAL_EPUB_ORIGIN,
+    MAX_EPUB_UPLOAD_BYTES,
 };
 use crate::service::local_pdf_book::{
-    is_local_pdf_origin, is_local_pdf_url, MAX_PDF_UPLOAD_BYTES,
+    is_local_pdf_origin, is_local_pdf_url, LocalPdfBookService, MAX_PDF_UPLOAD_BYTES,
 };
 use crate::service::local_txt_book::{
-    is_local_txt_origin, is_local_txt_url, RebuiltTxtToc, TxtTocRule, LOCAL_TXT_ORIGIN,
-    MAX_TXT_UPLOAD_BYTES,
+    is_local_txt_origin, is_local_txt_url, LocalTxtBookService, RebuiltTxtToc, TxtTocRule,
+    LOCAL_TXT_ORIGIN, MAX_TXT_UPLOAD_BYTES,
 };
 use crate::service::local_txt_default_rules::default_txt_toc_rules;
 use crate::util::text::{normalize_source_url, repair_encoded_url};
@@ -113,6 +115,10 @@ pub struct BookContentRequest {
     /// `strip_leading_content_title`。
     #[serde(rename = "chapterTitle")]
     pub chapter_title: Option<String>,
+    /// 卷标题章（一级目录）。为 `true` 且地址是「标题 + 序号」的合成地址时，
+    /// 正文直接返回空串。
+    #[serde(rename = "isVolume")]
+    pub is_volume: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -770,6 +776,177 @@ pub async fn get_book_info(
     get_book_info_core(&state, req).await
 }
 
+/// 重新拉取书源详情并写回书架（手机端详情页「刷新」的桌面实现）。
+///
+/// `get_book_info` 只返回详情、不落库；WebDAV 恢复后封面地址为空或失效时，
+/// 书架上永远只剩书名兜底图，需要这条能把新封面写回去的路径。
+pub async fn refresh_book_info_core(
+    state: &AppState,
+    req: BookInfoRequest,
+) -> Result<ApiResponse<serde_json::Value>, AppError> {
+    let user_ns = "default";
+
+    let url = req
+        .url
+        .ok_or_else(|| AppError::BadRequest("url required".to_string()))?;
+    let url = repair_encoded_url(&url);
+    if is_local_txt_url(&url)
+        || is_local_epub_url(&url)
+        || is_local_pdf_url(&url)
+        || req
+            .book_source_url
+            .as_deref()
+            .is_some_and(|origin| {
+                is_local_txt_origin(origin)
+                    || is_local_epub_origin(origin)
+                    || is_local_pdf_origin(origin)
+            })
+    {
+        return Err(AppError::BadRequest(
+            "本地书籍没有可刷新的书源详情".to_string(),
+        ));
+    }
+
+    let source = resolve_book_source(
+        state,
+        &user_ns,
+        req.book_source_url,
+        req.book_source,
+        Some(&url),
+    )
+    .await?;
+    // 先抓详情再改书架：抓失败时书架保持原样。
+    let info = state
+        .book_service
+        .get_book_info(&user_ns, &source, &url)
+        .await?;
+    let mut book = state
+        .book_service
+        .get_shelf_book(&user_ns, &url)
+        .await?
+        .ok_or_else(|| AppError::BadRequest("书籍不在书架中".to_string()))?;
+
+    // 手机本地封面路径在桌面端必然 404，已落库的旧数据也在这里清掉 —— 自定义
+    // 封面优先级最高，留着会让刷新回来的新封面显示不出来。
+    if book
+        .custom_cover_url
+        .as_deref()
+        .is_some_and(desktop_unusable_cover_url)
+    {
+        book.custom_cover_url = None;
+    }
+    if book
+        .cover_url
+        .as_deref()
+        .is_some_and(desktop_unusable_cover_url)
+    {
+        book.cover_url = None;
+    }
+
+    let old_cover = book
+        .cover_url
+        .clone()
+        .filter(|cover| !cover.trim().is_empty());
+    apply_refreshed_book_info(&mut book, info);
+    // 刷新时清掉旧地址的封面缓存，否则同一个地址会一直命中旧字节（如过期的
+    // 防盗页），点了刷新也看不出变化。清理失败不影响刷新。
+    if let Some(old_cover) = old_cover {
+        let _ = state
+            .book_service
+            .delete_cover_cache(&user_ns, &old_cover)
+            .await;
+        crate::api::protocol::remove_cover_cache_urls(&[old_cover]);
+    }
+    let saved = state.book_service.save_book(&user_ns, book).await?;
+    Ok(ApiResponse::ok(
+        serde_json::to_value(saved).unwrap_or_default(),
+    ))
+}
+
+/// `refresh_book_info` 的 Tauri 入口: 只是 core 的薄壳。
+#[tauri::command]
+pub async fn refresh_book_info(
+    state: tauri::State<'_, AppState>,
+    req: BookInfoRequest,
+) -> Result<ApiResponse<serde_json::Value>, AppError> {
+    refresh_book_info_core(&state, req).await
+}
+
+/// 桌面端取不到的封面地址：手机本地文件路径与 Legado 的 `use_default_cover`。
+fn desktop_unusable_cover_url(value: &str) -> bool {
+    let value = value.trim();
+    value.is_empty()
+        || value == "use_default_cover"
+        || !(value.starts_with("http://") || value.starts_with("https://"))
+}
+
+/// 把详情页结果合并进书架记录。
+///
+/// 封面以详情页为准（刷新就是为换掉失效地址）；书名/作者只补空，用户改过简介
+/// 时不覆盖，`custom_cover_url` 不碰，`toc_url` 也只补空以免作废目录缓存。
+fn apply_refreshed_book_info(book: &mut Book, info: Book) {
+    fn clean(value: Option<String>) -> Option<String> {
+        value.filter(|v| !v.trim().is_empty())
+    }
+
+    let Book {
+        name,
+        author,
+        cover_url,
+        toc_url,
+        intro,
+        latest_chapter_title,
+        word_count,
+        kind,
+        update_time,
+        origin_name,
+        ..
+    } = info;
+
+    if let Some(cover_url) = clean(cover_url) {
+        book.cover_url = Some(cover_url);
+    }
+    // 用户改过简介时 `original_intro` 有值，不能覆盖。
+    if book.original_intro.is_none() {
+        if let Some(intro) = clean(intro.clone()) {
+            book.intro = Some(intro);
+        }
+    }
+    if book.name.trim().is_empty() && !name.trim().is_empty() {
+        book.name = name;
+    }
+    if book.author.trim().is_empty() {
+        book.author = author;
+    }
+    if let Some(latest) = clean(latest_chapter_title) {
+        book.latest_chapter_title = Some(latest);
+    }
+    if book
+        .toc_url
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        book.toc_url = clean(toc_url);
+    }
+    if book.intro.is_none() {
+        book.intro = clean(intro);
+    }
+    if book.kind.is_none() {
+        book.kind = clean(kind);
+    }
+    if book.word_count.is_none() {
+        book.word_count = clean(word_count);
+    }
+    if book.update_time.is_none() {
+        book.update_time = clean(update_time);
+    }
+    if book.origin_name.is_none() {
+        book.origin_name = clean(origin_name);
+    }
+}
+
 /// `get_chapter_list` 的共享实现 (Tauri command 与 Web HTTP handler 共用)。
 pub async fn get_chapter_list_core(
     state: &AppState,
@@ -966,6 +1143,11 @@ pub async fn get_chapter_list(
     get_chapter_list_core(&state, req).await
 }
 
+/// 卷标题章的地址是否为目录解析拼出的**合成地址**（`finalize_chapter_url` 的「标题 + 序号」）。
+fn is_volume_placeholder_url(chapter_url: &str, chapter_title: &str) -> bool {
+    !chapter_title.trim().is_empty() && chapter_url.starts_with(chapter_title)
+}
+
 /// `get_book_content` 的共享实现。
 ///
 /// `on_stage` 是加载阶段回调。Tauri 侧传 `ipc::Channel`, Web 侧传 `None`
@@ -1061,6 +1243,18 @@ pub async fn get_book_content_core(
         return Ok(ApiResponse::ok(serde_json::Value::String(content)));
     }
 
+    // 卷标题章不跑正文规则（对齐 legado `isVolume && url.startsWith(title)`）：
+    // 合成地址不是章节页，正文脚本会抛「参数错误」。
+    if req.is_volume == Some(true)
+        && req.chapter_url.as_deref().is_some_and(|url| {
+            req.chapter_title
+                .as_deref()
+                .is_some_and(|title| is_volume_placeholder_url(url, title))
+        })
+    {
+        return Ok(ApiResponse::ok(serde_json::Value::String(String::new())));
+    }
+
     // Determine book_url and chapter_url
     let (book_url, chapter_url) = if let Some(url) = &req.chapter_url {
         // Check if url looks like a book URL (not a chapter URL) and we have an index
@@ -1127,7 +1321,12 @@ pub async fn get_book_content_core(
                     )));
                 }
             }
-            (url.clone(), chapters[idx].url.clone())
+            // 按 index 取章时同样跳过卷标题章。
+            let target = &chapters[idx];
+            if target.is_volume && is_volume_placeholder_url(&target.url, &target.title) {
+                return Ok(ApiResponse::ok(serde_json::Value::String(String::new())));
+            }
+            (url.clone(), target.url.clone())
         } else {
             // Prefer the explicit book URL so offline reads use the same cache
             // directory that was used when the chapter was cached.
@@ -1964,6 +2163,68 @@ pub async fn set_book_source(
 
     Ok(ApiResponse::ok(
         serde_json::to_value(saved).unwrap_or_default(),
+    ))
+}
+
+/// 移除书架里正文文件已不存在的本地书（网络书与可读的本地书保留）。
+pub async fn prune_missing_local_books_core(state: &AppState) -> Result<Value, AppError> {
+    prune_missing_local_books_with(
+        &state.book_service,
+        &state.local_txt_book_service,
+        &state.local_epub_book_service,
+        &state.local_pdf_book_service,
+    )
+    .await
+}
+
+/// `prune_missing_local_books_core` 的显式依赖版本，便于单测与复用。
+pub async fn prune_missing_local_books_with(
+    book_service: &BookService,
+    local_txt: &LocalTxtBookService,
+    local_epub: &LocalEpubBookService,
+    local_pdf: &LocalPdfBookService,
+) -> Result<Value, AppError> {
+    let user_ns = "default";
+    let mut removed: Vec<Value> = Vec::new();
+    book_service
+        .update_books_in_place(user_ns, |books| {
+            let before = books.len();
+            books.retain(|book| {
+                let exists = if is_local_txt_origin(&book.origin)
+                    || is_local_txt_url(&book.book_url)
+                {
+                    local_txt.has_content_file(user_ns, &book.book_url)
+                } else if is_local_epub_origin(&book.origin)
+                    || is_local_epub_url(&book.book_url)
+                {
+                    local_epub.has_content_file(user_ns, &book.book_url)
+                } else if is_local_pdf_origin(&book.origin)
+                    || is_local_pdf_url(&book.book_url)
+                {
+                    local_pdf.has_content_file(user_ns, &book.book_url)
+                } else {
+                    true
+                };
+                if !exists {
+                    removed.push(serde_json::json!({
+                        "name": book.name,
+                        "bookUrl": book.book_url,
+                    }));
+                }
+                exists
+            });
+            Ok(books.len() != before)
+        })
+        .await?;
+    Ok(serde_json::json!({ "removed": removed }))
+}
+
+#[tauri::command]
+pub async fn prune_missing_local_books(
+    state: tauri::State<'_, AppState>,
+) -> Result<ApiResponse<Value>, AppError> {
+    Ok(ApiResponse::ok(
+        prune_missing_local_books_core(&state).await?,
     ))
 }
 
@@ -4444,6 +4705,8 @@ mod tests {
         book_matches_delete_target, build_available_book_source_response,
         cache_count_for_shelf_display, dedup_chapters, fallback_available_book,
         dedup_txt_toc_rules, merge_book, normalize_txt_toc_rules, normalized_url_arg,
+        apply_refreshed_book_info,
+        desktop_unusable_cover_url,
         upsert_txt_toc_rule,
         resolve_cache_start_index, retain_enabled_source_books, run_cache_tasks,
         should_use_available_source_cache, is_current_source_candidate,
@@ -4457,6 +4720,7 @@ mod tests {
         take_available_source_sse_matches, GetAvailableBookSourceRequest,
         SearchCancellationGuard, SEARCH_CANCELLATIONS, SEARCH_CANCEL_REQUESTS,
         SEARCH_CANCEL_REQUEST_TTL,
+        is_volume_placeholder_url,
     };
     use crate::error::error::AppError;
     use crate::model::book_chapter::BookChapter;
@@ -4475,6 +4739,20 @@ mod tests {
             enable,
             order: id.unsigned_abs() as i64,
         }
+    }
+
+    /// 卷标题章的合成地址（`finalize_chapter_url` 拼出来的「标题 + 序号」）必须能被认出：
+    /// 认不出就会把它当章节页去抓、去跑正文脚本，番茄一类书源会抛「参数错误」。
+    #[test]
+    fn detects_volume_placeholder_chapter_urls() {
+        assert!(is_volume_placeholder_url("第一卷：默认0", "第一卷：默认"));
+        assert!(!is_volume_placeholder_url(
+            "https://fanqienovel.com/page/7665193065501445145#7670031790517518872",
+            "第1章 雷火馆"
+        ));
+        // 标题为空时不能判成卷章（否则真实章节会被整章跳过）。
+        assert!(!is_volume_placeholder_url("第一卷：默认0", ""));
+        assert!(!is_volume_placeholder_url("https://example.test/1", "第一卷：默认"));
     }
 
     #[test]
@@ -5356,6 +5634,110 @@ mod tests {
 
         assert_eq!(
             target.toc_url.as_deref(),
+            Some("https://example.test/book/catalog")
+        );
+    }
+
+    /// 刷新详情必须**换掉**失效封面，而不是像换源那样只补空。
+    #[test]
+    fn refresh_book_info_replaces_stale_cover() {
+        let mut shelf = Book {
+            name: "测试书".into(),
+            author: "作者".into(),
+            book_url: "https://example.test/book".into(),
+            origin: "https://example.test".into(),
+            cover_url: Some("https://img.example/expired.jpg".into()),
+            toc_url: Some("https://example.test/book/catalog".into()),
+            ..Book::default()
+        };
+        let info = Book {
+            cover_url: Some("https://img.example/fresh.jpg".into()),
+            ..Book::default()
+        };
+
+        apply_refreshed_book_info(&mut shelf, info);
+
+        assert_eq!(
+            shelf.cover_url.as_deref(),
+            Some("https://img.example/fresh.jpg"),
+            "刷新就是用详情页的新地址替换旧封面"
+        );
+    }
+
+    /// 用户自定义过的简介不能刷新覆盖；自定义封面也不能被清掉。
+    #[test]
+    fn refresh_book_info_keeps_user_customized_fields() {
+        let mut shelf = Book {
+            name: "自定义书名".into(),
+            author: "作者".into(),
+            book_url: "https://example.test/book".into(),
+            origin: "https://example.test".into(),
+            cover_url: Some("https://img.example/old.jpg".into()),
+            custom_cover_url: Some("http://reader.localhost/files?path=default/covers/a.png".into()),
+            intro: Some("我自己写的简介".into()),
+            original_intro: Some("书源原简介".into()),
+            ..Book::default()
+        };
+        let info = Book {
+            name: "书源书名".into(),
+            cover_url: Some("https://img.example/fresh.jpg".into()),
+            intro: Some("书源简介".into()),
+            ..Book::default()
+        };
+
+        apply_refreshed_book_info(&mut shelf, info);
+
+        assert_eq!(shelf.name, "自定义书名");
+        assert_eq!(shelf.intro.as_deref(), Some("我自己写的简介"));
+        assert_eq!(
+            shelf.custom_cover_url.as_deref(),
+            Some("http://reader.localhost/files?path=default/covers/a.png")
+        );
+        // 自定义封面背后的原始封面仍要跟着刷新，「恢复原始封面」才能落到新图。
+        assert_eq!(shelf.cover_url.as_deref(), Some("https://img.example/fresh.jpg"));
+    }
+
+    /// 手机本地封面路径在桌面端不可用；http(s) 地址必须保留。
+    #[test]
+    fn detects_only_unusable_cover_urls() {
+        assert!(desktop_unusable_cover_url(
+            "/storage/emulated/0/Android/data/io.legado.app/cache/cover/a.jpg"
+        ));
+        assert!(desktop_unusable_cover_url("content://media/external/images/1"));
+        assert!(desktop_unusable_cover_url("use_default_cover"));
+        assert!(desktop_unusable_cover_url(""));
+        assert!(!desktop_unusable_cover_url("https://img.example/a.jpg"));
+        assert!(!desktop_unusable_cover_url(
+            "http://reader.localhost/files?path=default/covers/a.png"
+        ));
+    }
+
+    /// 详情页返回空串时不能把书架里有效的值写成 `Some("")`。
+    #[test]
+    fn refresh_book_info_ignores_blank_fields() {
+        let mut shelf = Book {
+            name: "测试书".into(),
+            author: "作者".into(),
+            book_url: "https://example.test/book".into(),
+            origin: "https://example.test".into(),
+            cover_url: Some("https://img.example/keep.jpg".into()),
+            intro: Some("原简介".into()),
+            toc_url: Some("https://example.test/book/catalog".into()),
+            ..Book::default()
+        };
+        let info = Book {
+            cover_url: Some("  ".into()),
+            intro: Some("".into()),
+            toc_url: Some("".into()),
+            ..Book::default()
+        };
+
+        apply_refreshed_book_info(&mut shelf, info);
+
+        assert_eq!(shelf.cover_url.as_deref(), Some("https://img.example/keep.jpg"));
+        assert_eq!(shelf.intro.as_deref(), Some("原简介"));
+        assert_eq!(
+            shelf.toc_url.as_deref(),
             Some("https://example.test/book/catalog")
         );
     }
