@@ -82,5 +82,16 @@ describe('backendErrors localization', () => {
     expect(localizeErrorMessage('规则名称不能为空')).toBe('Tên quy tắc không được để trống')
     expect(localizeErrorMessage('本地书籍没有可刷新的书源详情')).toBe('Sách cục bộ không có chi tiết nguồn để làm mới')
     expect(localizeErrorMessage('远端备份压缩包超过 128 MB')).toBe('Gói sao lưu từ xa vượt quá 128 MB')
+    expect(localizeErrorMessage('端口不能为 0')).toBe('Cổng không thể là 0')
+    expect(localizeErrorMessage('保存配置失败: permission denied')).toBe('Lưu cấu hình thất bại: permission denied')
+  })
+
+  it('translates MCP configuration and port errors', () => {
+    setLocale('en-US')
+    expect(localizeErrorMessage('端口不能为 0')).toBe('Port cannot be 0')
+    expect(localizeErrorMessage('保存配置失败: disk full')).toBe('Failed to save configuration: disk full')
+    expect(localizeErrorMessage('bind failed；恢复原设置也失败: io error')).toBe(
+      'bind failed; restoring previous settings also failed: io error',
+    )
   })
 })

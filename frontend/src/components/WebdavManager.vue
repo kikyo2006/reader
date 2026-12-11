@@ -80,6 +80,22 @@
                   @click="appStore.setLegadoSyncEnabled(!appStore.legadoSyncEnabled)"
                 ><span></span></button>
               </div>
+              <div class="sync-progress-toggle prompt-toggle">
+                <div class="setting-switch-copy">
+                  <span>{{ t('backup.syncPrompt') }}</span>
+                  <small>{{ appStore.legadoSyncPrompt ? t('backup.syncPromptOnDesc') : t('backup.syncPromptOffDesc') }}</small>
+                </div>
+                <button
+                  class="switch-control"
+                  :class="{ on: appStore.legadoSyncPrompt }"
+                  type="button"
+                  role="switch"
+                  :aria-checked="appStore.legadoSyncPrompt"
+                  :aria-label="t('backup.syncPromptAria')"
+                  :disabled="!appStore.legadoSyncEnabled"
+                  @click="appStore.setLegadoSyncPrompt(!appStore.legadoSyncPrompt)"
+                ><span></span></button>
+              </div>
               <div v-if="remoteError" class="notice error remote-error">{{ remoteError }}</div>
               <div v-if="remoteLoading" class="empty-state compact-empty">{{ t('backup.loadingWebdav') }}</div>
               <div v-else-if="remoteConfigured && remoteBackups.length === 0" class="empty-state compact-empty">{{ t('backup.emptyWebdav') }}</div>
@@ -853,6 +869,13 @@ async function restoreBackup(entry: EntryRow) {
   border-top: 1px solid var(--color-divider);
 }
 
+/* 从属于「同步阅读进度」的子开关：紧贴上一行，不再画分隔线。 */
+.sync-progress-toggle.prompt-toggle {
+  margin-top: var(--space-2);
+  padding-top: 0;
+  border-top: 0;
+}
+
 .sync-progress-toggle .setting-switch-copy {
   display: grid;
   gap: 3px;
@@ -905,6 +928,11 @@ async function restoreBackup(entry: EntryRow) {
 .sync-progress-toggle .switch-control.on span {
   transform: translateX(18px);
   background: var(--color-primary-soft-text);
+}
+
+.sync-progress-toggle .switch-control:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .remote-backup-list {

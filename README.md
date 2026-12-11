@@ -90,6 +90,17 @@ Switch display languages on-the-fly anytime in **Settings → Language** (`Cài 
 - Instant runtime switching with immediate reactive UI re-render and persistent storage.
 - Auto-localized date formats, reading statistics units, and default section labels.
 
+### Book Source Debugging (MCP Server)
+
+- Enable in desktop **Settings → App → Book Source Debugging (MCP)** to let MCP-compatible clients such as Claude or Cursor directly invoke book source debugging tools.
+- Four **read-only** tools: list sources, inspect rules, single-step debug (returns request URL, status code, raw response, and parsed results), and availability check.
+- One **write** tool `save_book_source`: two-phase workflow returning a field-level diff preview first, and only persisting when `confirm: true` is passed.
+- Listens on `127.0.0.1:1123` by default without authentication (same loopback boundary as Web Access; do not forward this port externally).
+- No bulk import/delete tools (those remain in the Book Source Manager UI).
+- Unsaved sources can be debugged directly by passing JSON via `bookSource` without saving to the library first.
+
+See [`docs/mcp.md`](docs/mcp.md) for details.
+
 ### Reading Statistics & RSS Feeds
 
 - Track total reading time, read character counts, and active consecutive streak days.
@@ -162,7 +173,8 @@ Manage your backups under **Settings → Data → Backup & Restore**:
 
 - Backups are compressed into standardized ZIP archives (fully compatible with Legado).
 - Built-in WebDAV client allows manual upload, download, and synchronization with cloud storage providers (Nextcloud, TeraCloud, InfiniCLOUD, etc.).
-- Reading progress syncs automatically with Legado's `bookProgress` format upon opening or closing books.
+- Reading progress syncs automatically with Legado's `bookProgress` format upon opening or closing books, with an optional **Prompt Before Sync** toggle (off by default to match mobile Legado) that asks before overwriting local progress when newer cloud progress is detected.
+- Bidirectional ZIP backup compatibility: restore ZIP archives created by Legado, and Legado can import bookshelf, book sources, RSS, bookmarks, replace rules, and reading progress from backups exported by Reader.
 
 ## Data & Privacy
 

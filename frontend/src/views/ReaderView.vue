@@ -1,7 +1,10 @@
 <template>
   <div
     class="reader-view"
-    :class="{ 'disable-system-callout': disableSystemCallout }"
+    :class="{
+      'disable-system-callout': disableSystemCallout,
+      'reading-epub': isLocalEpubBook(store.book),
+    }"
     :style="{
       color: effectiveFontColor,
       colorScheme: readerColorScheme,
@@ -77,7 +80,8 @@
       :has-background="hasReaderBackground"
       :can-add-to-shelf="canAddToShelf"
       :adding-to-shelf="addingToShelf"
-      @goHome="goHome"
+      :back-label="backLabel"
+      @goBack="exitReader"
       @addToShelf="addCurrentBookToShelf"
       @scrollTop="scrollToTop"
       @scrollBottom="scrollToBottom"
@@ -189,7 +193,7 @@
             class="book-load-error-btn"
             @click="openSourcePanelFromError"
           >{{ t('bookDetail.changeSource') }}</button>
-          <button type="button" class="book-load-error-btn" @click="goHome">{{ t('nav.bookshelf') }}</button>
+          <button type="button" class="book-load-error-btn" @click="exitReader">{{ backActionText }}</button>
         </div>
       </div>
 
@@ -473,6 +477,7 @@ import {
   shouldRevealReaderControls,
 } from '../utils/readerHoverControls'
 import { resolveReaderBackTarget } from '../utils/readerBack'
+import { resolveReaderReturnKey, resolveReaderReturnPath } from '../utils/readerReturn'
 import {
   LOCAL_CHAPTER_LOADING_DELAY_MS,
   isChapterLoadingActive,
@@ -487,6 +492,7 @@ import {
   processSourceImageOptions,
   reserveImageSpace,
   settleReaderImageLayout,
+  rewriteSourceImageUrls,
 } from '../utils/sourceImageOptions'
 import { repairSourceImageHtml } from '../utils/sourceImageHtml'
 import { sanitizeEpubChapterHtml, sanitizeSourceChapterHtml } from '../utils/readerHtmlSanitize'
@@ -510,7 +516,7 @@ import {
   readerLandingPageIndexAfterPrevChapter,
   readerPageIndexFromProgress,
 } from '../utils/readerPageIndex'
-import { splitParagraphs, splitParagraphsAroundExisting } from '../utils/readerParagraph'
+import { splitParagraphs, splitParagraphsAroundExisting, splitExistingParagraphsAtBreaks } from '../utils/readerParagraph'
 import { resolveReaderBackground } from '../utils/readerColor'
 import { canAddCurrentBookToShelf, resolveShelfMembership } from '../utils/readerShelf'
 import { resetFullscreenIntent, toggleAppFullscreen } from '../composables/useAppFullscreen'
@@ -1373,6 +1379,8 @@ function formatChapterHtml(rawText: string) {
     // 原始 XHTML 直接送进 WebView。EPUB 需要保留 <style> 与 SVG，不能用
     // 书源那套 `html` profile。
     wrapper.innerHTML = sanitizeEpubChapterHtml(text)
+    // 拆 EPUB 里用 <br> 分行的 <p>，避免朗读把整章当成一段。
+    wrapper.innerHTML = splitExistingParagraphsAtBreaks(wrapper.innerHTML)
     // 原书样式从正文流里摘出来注入文档 head: 样式已按 `.epub-chapter-content`
     // 作用域化, 放在 head 同样只作用于本章容器; 留在正文里则会被分页逻辑当成
     // 内联内容包进 <p>, 一旦该页被切分, `Range.cloneContents` 会切出半截 CSS。
@@ -1429,6 +1437,11 @@ function formatChapterHtml(rawText: string) {
 
   rewriteLocalEpubAssetSrcs(wrapper)
   processSourceImageOptions(wrapper)
+  rewriteSourceImageUrls(
+    wrapper,
+    store.book?.origin || '',
+    store.currentChapter?.url || '',
+  )
   reserveImageSpace(wrapper)
   highlightSearchText(wrapper)
   return wrapper.innerHTML
@@ -1989,14 +2002,41 @@ function applyPendingPrevChapterLanding(): boolean {
 }
 
 // Navigation
-function goHome() {
+/** 顶栏「返回」文案，跟随进入阅读页前的页面变化。 */
+const backTargetKey = computed(() => resolveReaderReturnKey())
+/** 顶栏左侧「返回」按钮的文案，跟随入口页面（首页/书海/最近/统计/RSS）。 */
+const backLabel = computed(() => {
+  switch (backTargetKey.value) {
+    case 'home':
+      return t('common.home')
+    case 'explore':
+      return t('nav.explore')
+    case 'recent':
+      return t('nav.recent')
+    case 'stats':
+      return t('nav.stats')
+    case 'rss':
+      return 'RSS'
+    default:
+      return t('common.back')
+  }
+})
+/** 打开失败页的退出按钮文案。 */
+const backActionText = computed(() => {
+  if (backTargetKey.value === 'home') return t('reader.backToBookshelf')
+  if (backTargetKey.value === 'back') return t('common.back')
+  return t('reader.backToTarget', { target: backLabel.value })
+})
+
+/** 退出阅读页：回到进入前那一页；用 replace 避免阅读页留在历史里。 */
+function exitReader() {
   captureProgressForSync()
   try {
     sessionStorage.setItem('reader-skip-offline-restore', '1')
   } catch {
     // Ignore unavailable session storage; navigation should still work.
   }
-  router.replace('/')
+  router.replace(resolveReaderReturnPath())
 }
 
 /**
@@ -3417,7 +3457,7 @@ function openSourceFromContextMenu() {
 async function retryOpenBook() {
   const current = store.book
   if (!current) {
-    goHome()
+    exitReader()
     return
   }
   try {
@@ -3915,7 +3955,7 @@ function toggleFullscreen() {
 }
 
 /** 「返回」: 按弹层 → 选区菜单 → 搜索 → 朗读面板 → 书详情的顺序逐层退出,
- *  都没有时回书架。
+ *  都没有时回到进入阅读页前的页面(书海/书架/最近…)。
  *
  *  **工具栏不参与这一串层级**(判定见 utils/readerBack, 已单测覆盖)。旧实现把
  *  "收起工具栏"排在"退出"之前, 于是用户按第一次 Esc 只是把菜单栏收起来、
@@ -3949,7 +3989,7 @@ function handleReaderBack() {
       showBookInfo.value = false
       return
     default:
-      goHome()
+      exitReader()
   }
 }
 
@@ -4329,7 +4369,7 @@ onBeforeRouteLeave(() => {
 /** 等目录加载完再恢复位置/绑事件。
  *
  *  超时兜底是必需的: 详情页点章节现在是「先跳转、后加载」, 阅读页挂载时目录往往
- *  还在拉取。若书源请求长挂不返回, 没有超时就会一直卡在这里, 后面的键盘/滚轮监听、
+ *  还在拉取。若书源请求长挂不返回, 没有超时就会一直卡在这里, 后面的滚轮监听、
  *  TTS 计时器、事件注册全都不执行 —— 页面停在半初始化状态。到点后先按现有状态
  *  继续初始化, 目录回来后 store 的响应式仍会驱动正文渲染。 */
 const CHAPTER_LIST_WAIT_TIMEOUT_MS = 5000
@@ -4414,9 +4454,17 @@ function handleReaderWheel(event: WheelEvent) {
 }
 
 onMounted(async () => {
+  // 快捷键不能等目录与网盘进度同步：慢网盘时 Esc / 返回键会一起失效。
+  window.addEventListener('keydown', handleKeydown)
+  // 侧键/中键也能绑「返回」，同样提前注册；捕获阶段抢先于 WebView2 的默认行为。
+  window.addEventListener('mousedown', handleReaderMouseDown, true)
+  window.addEventListener('auxclick', handleReaderAuxClick, true)
+  window.addEventListener('mouseup', handleReaderMouseUpForHotkey, true)
   syncViewportSize()
   if (!store.book) {
     const restored = await store.restorePersistedSession()
+    // 恢复期间用户可能已按「返回」离开，别再启动阅读会话。
+    if (readerViewUnmounted) return
     if (!restored) {
       router.replace('/')
       return
@@ -4438,13 +4486,7 @@ onMounted(async () => {
   // 变化监听 —— 本地 PDF 的页面渲染要在这里补一次。
   void renderPdfPagesIfNeeded()
   loadSavedReadingPosition()
-  window.addEventListener('keydown', handleKeydown)
   window.addEventListener('wheel', handleReaderWheel, { passive: false })
-  // 鼠标键(中键/侧键)可绑快捷键。捕获阶段: 要抢在 WebView2 的中键自动滚动与
-  // 侧键前进后退之前消费掉这次按下。
-  window.addEventListener('mousedown', handleReaderMouseDown, true)
-  window.addEventListener('auxclick', handleReaderAuxClick, true)
-  window.addEventListener('mouseup', handleReaderMouseUpForHotkey, true)
   window.addEventListener('click', closeReaderContextMenu)
   // 书源图片气泡的 click 脚本(捕获阶段, 抢在翻页逻辑之前)
   document.addEventListener('click', handleSourceImageClick, true)
@@ -5443,6 +5485,11 @@ watch(
   height: auto !important;
   aspect-ratio: auto !important;
   background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+/* 本地 EPUB 原书写死的文字颜色会覆盖主题色，正文统一继承主题色并保留透明度。 */
+.reading-epub :deep(.chapter-text *) {
+  color: inherit !important;
 }
 
 /* 本地 EPUB: 正文排版以原书 CSS 为准(原书规则随章节内联, 在 DOM 中位于本组件

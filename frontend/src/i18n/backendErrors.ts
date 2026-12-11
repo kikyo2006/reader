@@ -39,6 +39,8 @@ export function stripAppErrorPrefix(message: string): string {
 }
 
 const EXACT_TRANSLATIONS: Record<string, LangPair> = {
+  // MCP
+  '端口不能为 0': { en: 'Port cannot be 0', vi: 'Cổng không thể là 0' },
   // TTS / Speech
   '朗读文本为空': { en: 'Text to speak is empty', vi: 'Nội dung cần đọc đang trống' },
   '朗读文本不能为空': { en: 'Text to speak cannot be empty', vi: 'Nội dung cần đọc không được để trống' },
@@ -398,6 +400,16 @@ const REGEX_TRANSLATIONS: Array<{
     pattern: /^发行版中没有适用于当前系统的更新文件（([^，]+)，([^）]+)）$/,
     en: 'No update package in this release matches your system ($1, $2)',
     vi: 'Không có tệp cập nhật nào trong bản phát hành này phù hợp với hệ thống ($1, $2)',
+  },
+  {
+    pattern: /^保存配置失败[：:]\s*(.+)$/s,
+    en: 'Failed to save configuration: $1',
+    vi: 'Lưu cấu hình thất bại: $1',
+  },
+  {
+    pattern: /^(.+?)；恢复原设置也失败[：:]\s*(.+)$/s,
+    en: '$1; restoring previous settings also failed: $2',
+    vi: '$1; khôi phục cài đặt cũ cũng thất bại: $2',
   },
 ]
 
