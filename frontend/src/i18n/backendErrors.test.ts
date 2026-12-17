@@ -94,4 +94,21 @@ describe('backendErrors localization', () => {
       'bind failed; restoring previous settings also failed: io error',
     )
   })
+
+  it('translates local book and cookie errors', () => {
+    setLocale('en-US')
+    expect(localizeErrorMessage('Cookie 格式无效')).toBe('Invalid cookie format')
+    expect(localizeErrorMessage('EPUB 文件损坏')).toBe('Corrupted EPUB file')
+    expect(localizeErrorMessage('EPUB 资源不存在')).toBe('EPUB resource not found')
+    expect(localizeErrorMessage('PDF 文件没有可读页面')).toBe('PDF file has no readable pages')
+    expect(localizeErrorMessage('TXT 文件内容不能为空')).toBe('TXT file content cannot be empty')
+    expect(localizeErrorMessage('PDF 解析任务失败: panic')).toBe('PDF parsing task failed: panic')
+    expect(localizeErrorMessage('页面地址无效: bad url')).toBe('Invalid page URL: bad url')
+    expect(localizeErrorMessage('读取 Cookie 失败: timeout')).toBe('Failed to read cookies: timeout')
+
+    setLocale('vi-VN')
+    expect(localizeErrorMessage('EPUB 文件损坏')).toBe('Tệp EPUB bị hỏng')
+    expect(localizeErrorMessage('TXT 文件内容不能为空')).toBe('Nội dung tệp TXT không được để trống')
+    expect(localizeErrorMessage('读取 Cookie 失败: timeout')).toBe('Đọc Cookie thất bại: timeout')
+  })
 })

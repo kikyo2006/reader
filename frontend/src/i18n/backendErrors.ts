@@ -41,6 +41,9 @@ export function stripAppErrorPrefix(message: string): string {
 const EXACT_TRANSLATIONS: Record<string, LangPair> = {
   // MCP
   '端口不能为 0': { en: 'Port cannot be 0', vi: 'Cổng không thể là 0' },
+  // Cookies / Local Books
+  'Cookie 格式无效': { en: 'Invalid cookie format', vi: 'Định dạng Cookie không hợp lệ' },
+  'EPUB 资源不存在': { en: 'EPUB resource not found', vi: 'Không tìm thấy tài nguyên EPUB' },
   // TTS / Speech
   '朗读文本为空': { en: 'Text to speak is empty', vi: 'Nội dung cần đọc đang trống' },
   '朗读文本不能为空': { en: 'Text to speak cannot be empty', vi: 'Nội dung cần đọc không được để trống' },
@@ -410,6 +413,21 @@ const REGEX_TRANSLATIONS: Array<{
     pattern: /^(.+?)；恢复原设置也失败[：:]\s*(.+)$/s,
     en: '$1; restoring previous settings also failed: $2',
     vi: '$1; khôi phục cài đặt cũ cũng thất bại: $2',
+  },
+  {
+    pattern: /^PDF 解析任务失败[：:]\s*(.+)$/s,
+    en: 'PDF parsing task failed: $1',
+    vi: 'Tác vụ phân tích PDF thất bại: $1',
+  },
+  {
+    pattern: /^页面地址无效[：:]\s*(.+)$/s,
+    en: 'Invalid page URL: $1',
+    vi: 'Địa chỉ trang không hợp lệ: $1',
+  },
+  {
+    pattern: /^读取 Cookie 失败[：:]\s*(.+)$/s,
+    en: 'Failed to read cookies: $1',
+    vi: 'Đọc Cookie thất bại: $1',
   },
 ]
 

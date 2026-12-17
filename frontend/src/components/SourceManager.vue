@@ -56,7 +56,7 @@
             <SourceList
               class="source-list-slot"
               :sources="filteredSources"
-              :loading="loading"
+              :loading="showListLoading"
               :selected-urls="selectedSourceUrls"
               :active-url="editingSource?.bookSourceUrl"
               :empty-title="sources.length ? t('source.list.noMatched') : t('source.list.empty')"
@@ -254,6 +254,8 @@ const filteredSources = computed(() =>
 )
 
 const sourceStats = computed(() => getBookSourceStats(sources.value, filteredSources.value))
+
+const showListLoading = computed(() => loading.value && sources.value.length === 0)
 
 const selectedFilteredSources = computed(() =>
   getVisibleSelection(filteredSources.value, selectedSourceUrls.value, (source) => source.bookSourceUrl)

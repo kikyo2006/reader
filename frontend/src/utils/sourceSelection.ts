@@ -171,7 +171,7 @@ export function getBookSourceOverview(source: BookSource | null) {
     group: source.bookSourceGroup?.trim() || t('extraErrors.sourceOverviewUngrouped'),
     statusText: source.enabled === false ? t('extraErrors.sourceOverviewDisabled') : t('extraErrors.sourceOverviewEnabled'),
     exploreText: source.enabledExplore === false ? t('extraErrors.sourceOverviewExploreDisabled') : t('extraErrors.sourceOverviewExploreEnabled'),
-    cookieText: source.enabledCookieJar ? t('extraErrors.sourceOverviewCookieIsolated') : t('extraErrors.sourceOverviewCookieDefault'),
+    cookieText: t('extraErrors.sourceOverviewCookieIsolated'),
     hasSearch: Boolean(source.searchUrl || source.ruleSearch),
     hasExplore: Boolean(source.exploreUrl || source.ruleExplore),
     hasBookInfo: Boolean(source.ruleBookInfo),
