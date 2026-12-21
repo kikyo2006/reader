@@ -135,12 +135,12 @@
           </div>
 
           <!-- Intro -->
-          <div v-if="displayBook.intro" class="book-intro">
+          <div v-if="displayIntro" class="book-intro">
             <h3>{{ t('bookDetail.intro') }}</h3>
             <p
               :class="{ collapsed: !introExpanded }"
               @click="introExpanded = !introExpanded"
-            >{{ displayBook.intro }}</p>
+            >{{ displayIntro }}</p>
             <button
               class="intro-toggle"
               @click="introExpanded = !introExpanded"
@@ -381,6 +381,7 @@ import { useReaderStore } from '../stores/reader'
 import { useAppStore } from '../stores/app'
 import type { Book, SearchBook, BookChapter } from '../types'
 import { isLocalBook } from '../utils/localBook'
+import { introToPlainText } from '../utils/introText'
 import {
   getSourceCandidateCache,
   mergeForCommit,
@@ -559,6 +560,9 @@ const displayBook = computed(() => {
     intro: detailIntro.value || base.intro || '',
   }
 })
+
+/** 简介展示文本，折掉残留的 HTML 标签。 */
+const displayIntro = computed(() => introToPlainText(displayBook.value.intro))
 
 const displayOriginName = computed(() => {
   const source = selectedSource.value
@@ -1273,7 +1277,11 @@ function startEdit() {
     appStore.showToast(t('bookDetail.shelfNotLoadedWarning'), 'warning')
     return
   }
-  const baseline = createBookEditDraft(shelfBook)
+  // 编辑框展示清理后的简介，保存时顺带写回干净文本。
+  const baseline = createBookEditDraft({
+    ...shelfBook,
+    intro: introToPlainText(shelfBook.intro),
+  })
   editBaseline.value = baseline
   draft.value = { ...baseline }
   pendingCoverUploads.value = []
@@ -1287,7 +1295,8 @@ function startEdit() {
 function revertEdit() {
   const shelfBook = findShelfBook()
   if (!shelfBook) return
-  draft.value = resolveRevertDraft(shelfBook, editBaseline.value)
+  const reverted = resolveRevertDraft(shelfBook, editBaseline.value)
+  draft.value = { ...reverted, intro: introToPlainText(reverted.intro) }
 }
 
 function cancelEdit() {
@@ -1500,8 +1509,8 @@ async function readChapter(index: number) {
 async function addToShelf() {
   const b = activeBook()
   try {
-    await saveBook(b)
-    await shelfStore.fetchBooks()
+    const saved = await saveBook(b)
+    shelfStore.applySavedBook(saved)
     appStore.showToast(t('bookDetail.addedToShelf'), 'success')
   } catch (e: unknown) {
     appStore.showToast((e as Error).message || t('bookDetail.addToShelfFailed'), 'error')

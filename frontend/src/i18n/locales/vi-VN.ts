@@ -254,6 +254,8 @@ const viVN = {
       noVersionToInstall: 'Hiện không có bản cập nhật nào để cài đặt',
     },
     appearance: {
+      showBookCover: 'Hiển thị bìa sách',
+      showBookCoverAria: 'Hiển thị bìa sách',
       opacitySyncOn: 'Trang đọc và cửa sổ ứng dụng dùng cùng mức độ trong suốt',
       opacitySyncOff: 'Trang đọc dùng độ trong suốt riêng, có thể chỉnh trong cài đặt đọc',
       bgUpdatedToast: 'Đã cập nhật hình nền máy tính',
@@ -307,6 +309,8 @@ const viVN = {
   },
   bookshelf: {
     title: 'Tủ sách',
+    removeRecentTitle: 'Xóa khỏi đọc gần đây',
+    unreadPrefix: 'Chưa đọc',
     emptyTitle: 'Tủ sách đang trống',
     emptySub: 'Dùng thanh tìm kiếm phía trên để thêm sách, hoặc nhập file từ máy',
     importLocal: 'Nhập sách từ máy',

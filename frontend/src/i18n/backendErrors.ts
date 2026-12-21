@@ -44,6 +44,22 @@ const EXACT_TRANSLATIONS: Record<string, LangPair> = {
   // Cookies / Local Books
   'Cookie 格式无效': { en: 'Invalid cookie format', vi: 'Định dạng Cookie không hợp lệ' },
   'EPUB 资源不存在': { en: 'EPUB resource not found', vi: 'Không tìm thấy tài nguyên EPUB' },
+  // Source Browser / Cloudflare Verification
+  '后台网页请求缺少等待标识': { en: 'Background webpage request is missing a wait token', vi: 'Yêu cầu trang nền thiếu mã định danh chờ' },
+  '读取验证窗口 Cookie 失败': { en: 'Failed to read cookies from verification window', vi: 'Đọc Cookie từ cửa sổ xác thực thất bại' },
+  '关闭验证窗口时读取页面状态超时，请重新打开验证': { en: 'Timed out reading page state when closing verification window; please reopen verification', vi: 'Hết thời gian đọc trạng thái trang khi đóng cửa sổ xác thực, vui lòng mở lại' },
+  '验证窗口已关闭，页面结果未保存': { en: 'Verification window closed; page result was not saved', vi: 'Cửa sổ xác thực đã đóng, kết quả trang chưa được lưu' },
+  '后台网页只能加载 HTTP(S) 地址': { en: 'Background webpage can only load HTTP(S) URLs', vi: 'Trang nền chỉ có thể tải địa chỉ HTTP(S)' },
+  '设置后台网页运行状态超时': { en: 'Timed out updating background webpage state', vi: 'Hết thời gian cập nhật trạng thái trang nền' },
+  '后台网页已关闭': { en: 'Background webpage is closed', vi: 'Trang nền đã đóng' },
+  '提交网页导航超时': { en: 'Timed out submitting webpage navigation', vi: 'Hết thời gian gửi điều hướng trang' },
+  '网页已关闭': { en: 'Webpage is closed', vi: 'Trang web đã đóng' },
+  '后台网页加载超时（60 秒），请检查代理或稍后重试': { en: 'Background webpage load timed out (60s); check proxy or try again later', vi: 'Tải trang nền quá thời gian (60 giây), vui lòng kiểm tra proxy hoặc thử lại sau' },
+  '执行后台网页脚本超时': { en: 'Timed out executing background webpage script', vi: 'Hết thời gian chạy script trên trang nền' },
+  '站点验证已完成，已自动重试': { en: 'Site verification completed; automatically retried', vi: 'Xác thực trang web hoàn tất, đã tự động thử lại' },
+  '已取消网页操作': { en: 'Webpage operation cancelled', vi: 'Đã hủy thao tác trang web' },
+  '网页操作已结束或等待超时': { en: 'Webpage operation ended or timed out', vi: 'Thao tác trang web đã kết thúc hoặc quá thời gian chờ' },
+  '后台网页加载超时': { en: 'Background webpage load timed out', vi: 'Tải trang nền quá thời gian' },
   // TTS / Speech
   '朗读文本为空': { en: 'Text to speak is empty', vi: 'Nội dung cần đọc đang trống' },
   '朗读文本不能为空': { en: 'Text to speak cannot be empty', vi: 'Nội dung cần đọc không được để trống' },
@@ -428,6 +444,86 @@ const REGEX_TRANSLATIONS: Array<{
     pattern: /^读取 Cookie 失败[：:]\s*(.+)$/s,
     en: 'Failed to read cookies: $1',
     vi: 'Đọc Cookie thất bại: $1',
+  },
+  {
+    pattern: /^打开书源验证窗口失败[：:]\s*(.+)$/s,
+    en: 'Failed to open source verification window: $1',
+    vi: 'Mở cửa sổ xác thực nguồn thất bại: $1',
+  },
+  {
+    pattern: /^导航书源网页失败[：:]\s*(.+)$/s,
+    en: 'Failed to navigate source webpage: $1',
+    vi: 'Điều hướng trang nguồn thất bại: $1',
+  },
+  {
+    pattern: /^无效的网址[：:]\s*(.+)$/s,
+    en: 'Invalid URL: $1',
+    vi: 'Địa chỉ URL không hợp lệ: $1',
+  },
+  {
+    pattern: /^创建后台网页失败[：:]\s*(.+)$/s,
+    en: 'Failed to create background webpage: $1',
+    vi: 'Tạo trang nền thất bại: $1',
+  },
+  {
+    pattern: /^导航后台网页失败[：:]\s*(.+)$/s,
+    en: 'Failed to navigate background webpage: $1',
+    vi: 'Điều hướng trang nền thất bại: $1',
+  },
+  {
+    pattern: /^设置后台网页运行状态失败[：:]\s*(.+)$/s,
+    en: 'Failed to update background webpage state: $1',
+    vi: 'Cập nhật trạng thái trang nền thất bại: $1',
+  },
+  {
+    pattern: /^提交网页导航失败[：:]\s*(.+)$/s,
+    en: 'Failed to submit webpage navigation: $1',
+    vi: 'Gửi điều hướng trang thất bại: $1',
+  },
+  {
+    pattern: /^网页携带请求头导航失败[：:]\s*(.+)$/s,
+    en: 'Failed to navigate webpage with headers: $1',
+    vi: 'Điều hướng trang kèm header thất bại: $1',
+  },
+  {
+    pattern: /^构造后台网页文档失败[：:]\s*(.+)$/s,
+    en: 'Failed to build background webpage document: $1',
+    vi: 'Tạo tài liệu trang nền thất bại: $1',
+  },
+  {
+    pattern: /^执行后台网页脚本失败[：:]\s*(.+)$/s,
+    en: 'Failed to execute background webpage script: $1',
+    vi: 'Chạy script trang nền thất bại: $1',
+  },
+  {
+    pattern: /^响应体过大（(\d+)\s*字节），已中止读取$/,
+    en: 'Response body too large ($1 bytes); reading aborted',
+    vi: 'Phản hồi quá lớn ($1 byte), đã dừng đọc',
+  },
+  {
+    pattern: /^响应体超过\s*(\d+)\s*字节上限，已中止读取$/,
+    en: 'Response body exceeded $1-byte limit; reading aborted',
+    vi: 'Phản hồi vượt quá giới hạn $1 byte, đã dừng đọc',
+  },
+  {
+    pattern: /^书源任务失败[：:]\s*(.+)$/s,
+    en: 'Book source task failed: $1',
+    vi: 'Tác vụ nguồn truyện thất bại: $1',
+  },
+  {
+    pattern: /^等待网页验证失败[：:]\s*(.+)$/s,
+    en: 'Failed waiting for webpage verification: $1',
+    vi: 'Chờ xác thực trang web thất bại: $1',
+  },
+  {
+    pattern: /^后台网页加载失败[：:]\s*(.+)$/s,
+    en: 'Failed to load background webpage: $1',
+    vi: 'Tải trang nền thất bại: $1',
+  },
+  {
+    pattern: /^读取页面状态失败[：:]\s*(.+)$/s,
+    en: 'Failed to read page state: $1',
+    vi: 'Đọc trạng thái trang thất bại: $1',
   },
 ]
 

@@ -217,6 +217,8 @@ const zhCN = {
       autoSaveHint: '改动会立即生效，无需保存',
     },
     appearance: {
+      showBookCover: '显示书籍封面',
+      showBookCoverAria: '显示书籍封面',
       opacitySyncOn: '阅读页与应用窗口使用同一档透明度',
       opacitySyncOff: '阅读页使用自己的透明度，可在阅读设置里单独调整',
       bgUpdatedToast: '桌面背景已更新',
@@ -307,6 +309,8 @@ const zhCN = {
   },
   bookshelf: {
     title: '书架',
+    removeRecentTitle: '删除最近阅读',
+    unreadPrefix: '未读',
     emptyTitle: '书架空空如也',
     emptySub: '点击上方搜索添加书籍，或导入本地文件',
     importLocal: '导入本地书籍',

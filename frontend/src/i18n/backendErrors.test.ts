@@ -111,4 +111,25 @@ describe('backendErrors localization', () => {
     expect(localizeErrorMessage('TXT 文件内容不能为空')).toBe('Nội dung tệp TXT không được để trống')
     expect(localizeErrorMessage('读取 Cookie 失败: timeout')).toBe('Đọc Cookie thất bại: timeout')
   })
+
+  it('translates source browser and response limit errors', () => {
+    setLocale('en-US')
+    expect(localizeErrorMessage('站点验证已完成，已自动重试')).toBe('Site verification completed; automatically retried')
+    expect(localizeErrorMessage('后台网页加载超时（60 秒），请检查代理或稍后重试')).toBe(
+      'Background webpage load timed out (60s); check proxy or try again later',
+    )
+    expect(localizeErrorMessage('响应体超过 1024 字节上限，已中止读取')).toBe(
+      'Response body exceeded 1024-byte limit; reading aborted',
+    )
+    expect(localizeErrorMessage('打开书源验证窗口失败: denied')).toBe('Failed to open source verification window: denied')
+
+    setLocale('vi-VN')
+    expect(localizeErrorMessage('验证窗口已关闭，页面结果未保存')).toBe(
+      'Cửa sổ xác thực đã đóng, kết quả trang chưa được lưu',
+    )
+    expect(localizeErrorMessage('响应体过大（2048 字节），已中止读取')).toBe(
+      'Phản hồi quá lớn (2048 byte), đã dừng đọc',
+    )
+    expect(localizeErrorMessage('读取页面状态失败: closed')).toBe('Đọc trạng thái trang thất bại: closed')
+  })
 })

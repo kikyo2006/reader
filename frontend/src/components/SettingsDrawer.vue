@@ -485,6 +485,22 @@
                 {{ t('settings.appearance.themeDark') }}
               </button>
             </div>
+            <div class="setting-switch-row">
+              <div class="setting-switch-copy">
+                <span>{{ t('settings.appearance.showBookCover') }}</span>
+              </div>
+              <button
+                class="switch-control"
+                :class="{ on: appStore.showBookCovers }"
+                type="button"
+                role="switch"
+                :aria-checked="appStore.showBookCovers"
+                :aria-label="t('settings.appearance.showBookCoverAria')"
+                @click="appStore.setShowBookCovers(!appStore.showBookCovers)"
+              >
+                <span></span>
+              </button>
+            </div>
             <!--
               背景图相关整块在 Web 端隐藏: 选图后要 `upload_background_image`
               把文件落到应用目录, 那是 Tauri 的 octet-stream 上传命令, 浏览器里
@@ -777,7 +793,7 @@ watch(() => props.modelValue, (visible) => {
   if (isDesktopApp && proxyModeDraft.value === 'system') {
     void appStore.applyNetworkProxy().catch(() => undefined)
   }
-})
+}, { immediate: true })
 
 // Single-user desktop: local WebDAV backup is always available.
 const webdavStatusTitle = computed(() => t('settings.backup.statusTitle'))

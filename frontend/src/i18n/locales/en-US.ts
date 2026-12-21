@@ -217,6 +217,8 @@ const enUS = {
       autoSaveHint: 'Changes take effect immediately, no need to save',
     },
     appearance: {
+      showBookCover: 'Show Book Covers',
+      showBookCoverAria: 'Show book covers',
       opacitySyncOn: 'Reading page and app window use the same opacity',
       opacitySyncOff: 'Reading page uses its own opacity, adjustable in reading settings',
       bgUpdatedToast: 'Desktop background updated',
@@ -307,6 +309,8 @@ const enUS = {
   },
   bookshelf: {
     title: 'Bookshelf',
+    removeRecentTitle: 'Remove from Recent',
+    unreadPrefix: 'Unread',
     emptyTitle: 'Your bookshelf is empty',
     emptySub: 'Use search above to add books or import local files',
     importLocal: 'Import Local Books',

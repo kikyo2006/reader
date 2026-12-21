@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, shallowRef, computed } from 'vue'
 import {
   exploreBook,
   exploreKindChars,
@@ -127,7 +127,7 @@ export const useExploreStore = defineStore('explore', () => {
     showLogin.value = false
   }
 
-  const books = ref<SearchBook[]>([])
+  const books = shallowRef<SearchBook[]>([])
   const loading = ref(false)
   const page = ref(1)
   const hasMore = ref(true)
@@ -609,6 +609,9 @@ export const useExploreStore = defineStore('explore', () => {
       if (browser) pendingBrowser.value = browser
       const messages = Array.isArray(response) ? [] : response.messages ?? []
       if (messages.length > 0) pendingMessages.value = [...pendingMessages.value, ...messages]
+      if (messages.some((message) => message.includes('站点验证已完成'))) {
+        void refreshCategories(false)
+      }
       const resultError = Array.isArray(response) ? null : response.error ?? null
       if (resultError) {
         error.value = resultError

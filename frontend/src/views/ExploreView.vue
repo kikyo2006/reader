@@ -502,14 +502,14 @@ async function handleAddToShelf(book: Book | SearchBook) {
     return
   }
   try {
-    await saveBook({
+    const saved = await saveBook({
       name: book.name,
       author: book.author,
       bookUrl: book.bookUrl,
       origin: book.origin,
       coverUrl: book.coverUrl,
     })
-    await shelfStore.fetchBooks()
+    shelfStore.applySavedBook(saved)
     appStore.showToast(t('explore.addedToShelf', { name: book.name }), 'success')
   } catch (e: unknown) {
     appStore.showToast((e as Error).message, 'error')

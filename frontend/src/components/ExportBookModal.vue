@@ -346,7 +346,7 @@ function cancelExport() {
 
 watch(() => props.modelValue, (visible) => {
   if (visible) syncPreset()
-})
+}, { immediate: true })
 watch(chapterRanges, () => {
   rangeError.value = validRanges.value === null ? t('exportModal.rangeHelp') : ''
 }, { deep: true })
