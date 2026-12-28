@@ -12,18 +12,17 @@
       <div class="shelf-header">
         <h1 class="shelf-title">
           {{ t('nav.bookshelf') }}
-          <span class="book-count">({{ visibleShelfBooks.length }})</span>
         </h1>
         <div class="shelf-actions">
           <template v-if="shelfStore.editMode">
-            <button class="shelf-btn" type="button" :title="t('common.selectAll')" :aria-label="t('common.selectAll')" @click="shelfStore.selectAll()">
+            <button class="shelf-btn shelf-btn--ghost" type="button" :title="t('common.selectAll')" :aria-label="t('common.selectAll')" @click="shelfStore.selectAll()">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M9 11l3 3L22 4" />
                 <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
               </svg>
               <span class="shelf-btn-label">{{ t('common.selectAll') }}</span>
             </button>
-            <button class="shelf-btn" type="button" :title="t('common.cancel')" :aria-label="t('common.cancel')" @click="shelfStore.clearSelection()">
+            <button class="shelf-btn shelf-btn--ghost" type="button" :title="t('common.cancel')" :aria-label="t('common.cancel')" @click="shelfStore.clearSelection()">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <rect x="3" y="3" width="18" height="18" rx="2" />
                 <path d="M8 12h8" />
@@ -32,7 +31,7 @@
             </button>
           </template>
           <button
-            class="shelf-btn"
+            class="shelf-btn shelf-btn--ghost"
             type="button"
             :title="t('bookshelf.importLocal')"
             :aria-label="t('bookshelf.importLocal')"
@@ -53,7 +52,7 @@
           <!-- 导出走桌面文件对话框(save dialog + 本地路径), 浏览器里没有等价能力。 -->
           <button
             v-if="!appStore.isWebMode"
-            class="shelf-btn"
+            class="shelf-btn shelf-btn--ghost"
             type="button"
             :title="t('bookDetail.exportBook')"
             :aria-label="t('bookDetail.exportBook')"
@@ -68,7 +67,7 @@
           </button>
           <button
             v-if="!appStore.isWebMode"
-            class="shelf-btn"
+            class="shelf-btn shelf-btn--ghost"
             type="button"
             :title="t('bookshelf.manageGroups')"
             :aria-label="t('bookshelf.manageGroups')"
@@ -82,7 +81,7 @@
           </button>
           <button
             v-if="!appStore.isWebMode"
-            class="shelf-btn"
+            class="shelf-btn shelf-btn--ghost"
             type="button"
             :title="t('bookDetail.cacheBook')"
             :aria-label="t('bookDetail.cacheBook')"
@@ -97,7 +96,7 @@
           </button>
           <button
             v-if="!appStore.isWebMode"
-            class="shelf-btn"
+            class="shelf-btn shelf-btn--ghost"
             type="button"
             :class="{ active: shelfStore.editMode }"
             :title="shelfStore.editMode ? t('bookshelf.finishBatch') : t('common.edit')"
@@ -144,32 +143,31 @@
           :class="{ 'is-group-dragging': groupTabsDrag.dragActive.value }"
           @scroll="updateGroupScrollState"
           @wheel="handleGroupTabsWheel"
+          @pointermove="groupTabsDrag.handlePointerMove"
+          @pointerup="groupTabsDrag.handlePointerUp"
+          @pointercancel="groupTabsDrag.handlePointerCancel"
         >
-          <div
-            v-if="groupTabsDrag.dropMarker.value"
-            class="group-drop-marker"
-            :style="groupTabsDrag.dropMarkerStyle.value"
-          />
-          <button
-            v-for="group in shelfStore.displayGroups"
-            :key="group.groupId"
-            :data-group-id="group.groupId"
-            class="tab-item"
-            :class="{
-              active: shelfStore.activeGroupId === group.groupId,
-              'is-group-dragging': groupTabsDrag.draggingGroupId.value === group.groupId && groupTabsDrag.dragActive.value,
-            }"
-            :aria-pressed="shelfStore.activeGroupId === group.groupId"
-            @click="groupTabsDrag.handleClick(group.groupId)"
-            @pointerdown="group.groupId > 0 && handleGroupTabPointerDown($event, group)"
-            @pointermove="groupTabsDrag.handlePointerMove($event)"
-            @touchmove="groupTabsDrag.handleTouchMove($event)"
-            @pointerup="groupTabsDrag.handlePointerUp($event)"
-            @pointercancel="groupTabsDrag.handlePointerCancel($event)"
-            @touchend="groupTabsDrag.handleTouchEnd($event)"
-          >
-            {{ formatGroupName(group) }}
-          </button>
+          <TransitionGroup name="group-reorder" tag="div" class="group-tabs-track">
+            <button
+              v-for="group in displayedGroups"
+              :key="group.groupId"
+              :data-group-id="group.groupId"
+              class="tab-item"
+              :class="{
+                active: shelfStore.activeGroupId === group.groupId,
+                'is-group-dragging': groupTabsDrag.draggingGroupId.value === group.groupId && groupTabsDrag.dragActive.value,
+              }"
+              :aria-pressed="shelfStore.activeGroupId === group.groupId"
+              @click="groupTabsDrag.handleClick(group.groupId)"
+              @pointerdown="group.groupId > 0 && handleGroupTabPointerDown($event, group)"
+            >
+              <span class="tab-name">{{ formatGroupName(group) }}</span>
+              <span
+                v-if="(groupBookCounts.get(group.groupId) ?? 0) > 0 || group.groupId === shelfStore.activeGroupId"
+                class="tab-count"
+              >{{ groupBookCounts.get(group.groupId) ?? 0 }}</span>
+            </button>
+          </TransitionGroup>
         </div>
         <button
           v-if="groupScrollRight"
@@ -183,20 +181,7 @@
             <path d="m9 18 6-6-6-6" />
           </svg>
         </button>
-        <Teleport to="body">
-          <div
-            v-if="groupTabsDrag.dragActive.value"
-            class="group-drag-ghost"
-            :style="{
-              left: `${groupTabsDrag.ghost.value.x}px`,
-              top: `${groupTabsDrag.ghost.value.y}px`,
-              width: `${groupTabsDrag.ghost.value.width}px`,
-              height: `${groupTabsDrag.ghost.value.height}px`,
-            }"
-          >
-            {{ groupTabsDrag.draggedName.value }}
-          </div>
-        </Teleport>
+        <div class="shelf-filter-bar">
         <!-- 编辑模式(全选/批量删除)作用于整个分组, 此时隐藏搜索框: 显示筛选
              子集却批量操作看不见的书, 对不可撤销的删除是危险的歧义。 -->
         <div v-if="!shelfStore.editMode" class="shelf-search">
@@ -264,6 +249,7 @@
               </button>
             </div>
           </Transition>
+        </div>
         </div>
       </div>
 
@@ -466,7 +452,17 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, watch } from 'vue'
+import {
+  ref,
+  computed,
+  defineAsyncComponent,
+  nextTick,
+  onActivated,
+  onBeforeUnmount,
+  onDeactivated,
+  onMounted,
+  watch,
+} from 'vue'
 import { useRouter } from 'vue-router'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { useBookshelfStore } from '../stores/bookshelf'
@@ -486,6 +482,7 @@ import { BOOK_SORT_KEYS, BOOK_SORT_OPTIONS, bookSortLabel } from '../utils/books
 import { filterShelfBooks } from '../utils/bookshelfFilter'
 import { groupMask as groupMaskFromIds } from '../utils/bookGroupBits'
 import { useGroupDragSort } from '../composables/useGroupDragSort'
+import { resolveGroupReorderTarget } from '../utils/groupOrder'
 import { useDelayedMount } from '../utils/delayedMount'
 import type { Book, BookGroup, SearchBook } from '../types'
 import { t } from '../i18n'
@@ -511,9 +508,41 @@ const groupScrollLeft = ref(false)
 const groupScrollRight = ref(false)
 let groupTabsResizeObserver: ResizeObserver | null = null
 let groupTabsScrollTimer: number | null = null
+const groupPreviewOrder = ref<number[] | null>(null)
+const displayedGroups = computed(() => {
+  const source = shelfStore.displayGroups
+  if (!groupPreviewOrder.value) return source
+  const byId = new Map(source.map((group) => [group.groupId, group]))
+  const reordered = groupPreviewOrder.value.flatMap((id) => {
+    const group = byId.get(id)
+    return group ? [group] : []
+  })
+  return reordered.length === source.length ? reordered : source
+})
+/** 各分组标签的书数 */
+const groupBookCounts = computed(() => {
+  const groups = displayedGroups.value
+  const bitIds = groups.filter((g) => g.groupId > 0).map((g) => g.groupId)
+  const counts = new Map<number, number>(bitIds.map((id) => [id, 0]))
+  let ungrouped = 0
+  for (const book of shelfStore.books) {
+    const mask = book.group || 0
+    if (!mask) {
+      ungrouped += 1
+    } else {
+      for (const id of bitIds) {
+        if ((mask & id) !== 0) counts.set(id, counts.get(id)! + 1)
+      }
+    }
+  }
+  counts.set(-1, shelfStore.books.length)
+  counts.set(0, ungrouped)
+  return counts
+})
+
 const groupTabsDrag = useGroupDragSort({
   items: () => shelfStore.displayGroups.map((group) => ({
-    ...group,
+    groupId: group.groupId,
     draggable: group.groupId > 0,
   })),
   direction: 'horizontal',
@@ -522,10 +551,27 @@ const groupTabsDrag = useGroupDragSort({
   onTap: (groupId) => {
     shelfStore.activeGroupId = groupId
   },
-  onReorder: async (draggedId, targetId, placement) => {
-    await shelfStore.reorderGroups(draggedId, targetId, placement)
+  onPreviewReorder: (orderedIds) => {
+    groupPreviewOrder.value = orderedIds
   },
+  onReorder: (orderedIds, draggedId) => persistGroupTabsOrder(orderedIds, draggedId),
 })
+watch(() => groupTabsDrag.dragActive.value, (active) => {
+  if (!active) groupPreviewOrder.value = null
+})
+
+async function persistGroupTabsOrder(orderedIds: number[], draggedId: number) {
+  const originalIds = shelfStore.visibleGroups.map((group) => group.groupId)
+  const target = resolveGroupReorderTarget(
+    originalIds,
+    orderedIds.filter((id) => id > 0),
+    draggedId,
+  )
+  if (!target) return
+  try {
+    await shelfStore.reorderGroups(draggedId, target.targetId, target.placement)
+  } catch {}
+}
 /** 书架网格实际展示的书: 当前分组按排序排好后, 再按关键词过滤。 */
 const visibleShelfBooks = computed(() => (
   filterShelfBooks(shelfStore.sortedBooks, bookSearchText.value)
@@ -582,7 +628,7 @@ function handleGroupTabsWheel(event: WheelEvent) {
 }
 
 function handleGroupTabPointerDown(event: PointerEvent, group: BookGroup) {
-  groupTabsDrag.handlePointerDown(event, group.groupId, group.groupName)
+  groupTabsDrag.handlePointerDown(event, group.groupId)
 }
 
 const showGroupSelect = ref(false)
@@ -650,6 +696,21 @@ function formatGroupName(group: { groupId: number; groupName: string }) {
   return group.groupName
 }
 
+function refreshShelfInBackground() {
+  // 只静默刷新本地数据，不重新联网补目录。
+  void shelfStore.fetchBooks({ prefetch: false, silent: true }).catch(() => undefined)
+  void shelfStore.fetchGroups({ preserveOnError: true }).catch(() => undefined)
+}
+
+let initialActivationSeen = false
+onActivated(() => {
+  if (!initialActivationSeen) {
+    initialActivationSeen = true
+    return
+  }
+  refreshShelfInBackground()
+  observeGroupTabs()
+})
 onMounted(async () => {
   let skipOfflineRestore = false
   try {
@@ -658,10 +719,16 @@ onMounted(async () => {
   } catch {
     // Ignore unavailable session storage.
   }
-  await Promise.all([
-    shelfStore.fetchBooks().catch(() => undefined),
-    shelfStore.fetchGroups().catch(() => undefined),
-  ])
+  const isInitialShelfLoad = !shelfStore.loaded
+  if (isInitialShelfLoad) {
+    await Promise.all([
+      shelfStore.fetchBooks().catch(() => undefined),
+      shelfStore.fetchGroups().catch(() => undefined),
+    ])
+  } else {
+    refreshShelfInBackground()
+    return
+  }
   if (!skipOfflineRestore && !appStore.isOnline) {
     const restored = await readerStore.restorePersistedSession()
     if (restored) {
@@ -1345,7 +1412,8 @@ watch(sortMenuOpen, (open) => {
   }
 })
 
-onBeforeUnmount(() => {
+function releaseShelfResources() {
+  sortMenuOpen.value = false
   groupTabsResizeObserver?.disconnect()
   groupTabsResizeObserver = null
   if (groupTabsScrollTimer !== null) {
@@ -1354,7 +1422,10 @@ onBeforeUnmount(() => {
   }
   window.removeEventListener('click', onSortMenuOutsideClick, true)
   window.removeEventListener('keydown', onSortMenuKeydown)
-})
+}
+
+onDeactivated(releaseShelfResources)
+onBeforeUnmount(releaseShelfResources)
 
 </script>
 
@@ -1374,19 +1445,12 @@ onBeforeUnmount(() => {
 .shelf-content {
   height: 100%;
   width: 100%;
-  max-width: 1760px;
-  margin: 0 auto;
+  max-width: none;
+  margin: 0;
   padding: 0 var(--space-6);
   display: flex;
   flex-direction: column;
   min-height: 0;
-}
-
-@media (min-width: 1600px) {
-  .shelf-content {
-    max-width: 1920px;
-    padding-inline: var(--space-10);
-  }
 }
 
 
@@ -1688,30 +1752,25 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: var(--space-6) 0 var(--space-3);
+  gap: var(--space-4);
+  padding: 12px 0 6px;
 }
 
 @media (min-width: 1600px) {
   .shelf-header {
-    padding-top: var(--space-8);
+    padding-top: var(--space-6);
   }
 }
 
 .shelf-title {
-  font-size: var(--text-2xl);
+  font-size: var(--text-xl);
   font-weight: 700;
   letter-spacing: 0;
 }
 
-.book-count {
-  font-size: var(--text-base);
-  font-weight: 400;
-  color: var(--color-text-tertiary);
-}
-
 .shelf-actions {
   display: flex;
-  gap: var(--space-2);
+  gap: 2px;
   align-items: center;
 }
 
@@ -1719,16 +1778,22 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-4);
+  gap: 6px;
+  padding: 0 var(--space-3);
   border-radius: var(--radius-md);
   font-size: var(--text-sm);
   font-weight: 500;
   color: var(--color-text-secondary);
-  border: 1px solid var(--color-border);
-  transition: all var(--duration-fast);
-  min-height: 38px;
+  border: 1px solid transparent;
+  background: transparent;
+  transition: background var(--duration-fast), color var(--duration-fast), border-color var(--duration-fast);
+  min-height: 34px;
   white-space: nowrap;
+}
+
+.shelf-btn--ghost:hover {
+  background: var(--color-bg-hover);
+  color: var(--color-text);
 }
 
 .shelf-btn:disabled {
@@ -1737,8 +1802,8 @@ onBeforeUnmount(() => {
 }
 
 .shelf-btn svg {
-  width: 17px;
-  height: 17px;
+  width: 16px;
+  height: 16px;
   flex-shrink: 0;
 }
 
@@ -1747,10 +1812,23 @@ onBeforeUnmount(() => {
   color: var(--color-text);
 }
 
-.shelf-btn.active {
+.shelf-btn.active,
+.shelf-btn--ghost.active:hover {
   background: var(--color-primary-soft-bg);
   color: var(--color-primary-soft-text);
   border-color: var(--color-primary-soft-border);
+}
+
+/* 中等宽度收起次要按钮文字 */
+@media (max-width: 1180px) {
+  .shelf-btn--ghost .shelf-btn-label {
+    display: none;
+  }
+
+  .shelf-btn--ghost {
+    width: 34px;
+    padding: 0;
+  }
 }
 
 .shelf-btn .spinning,
@@ -1766,53 +1844,70 @@ onBeforeUnmount(() => {
 .group-tabs {
   display: flex;
   align-items: center;
-  gap: var(--space-3);
-  border-bottom: 1px solid var(--color-border-light);
+  gap: var(--space-4);
+  min-height: 38px;
   margin-bottom: var(--space-2);
 }
 
 .tabs-scroll {
   flex: 1;
   min-width: 0;
-  display: flex;
-  gap: 0;
+  height: 38px;
   position: relative;
   overflow-x: auto;
   scrollbar-width: none;
+  border-bottom: 1px solid var(--color-border-light);
   -ms-overflow-style: none;
 }
 
 .tabs-scroll.is-group-dragging {
   cursor: grabbing;
+  user-select: none;
 }
 
-.group-drop-marker {
-  position: absolute;
-  z-index: 2;
-  width: 2px;
-  pointer-events: none;
-  background: var(--color-primary);
-  border-radius: 999px;
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-primary) 16%, transparent);
+.group-tabs-track {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+  width: max-content;
+  min-width: 100%;
+}
+
+.shelf-filter-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: 38px;
+}
+
+.group-reorder-move {
+  transition: transform 220ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 .group-drag-ghost {
-  position: fixed;
+  position: fixed !important;
   z-index: calc(var(--z-sticky) + 10);
-  pointer-events: none;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0 var(--space-3);
+  top: 0 !important;
+  left: 0 !important;
+  margin: 0 !important;
+  box-sizing: border-box;
+  border: 1px solid var(--color-primary-soft-border) !important;
+  border-radius: var(--radius-md) !important;
+  background: var(--color-bg-elevated) !important;
+  box-shadow:
+    0 14px 32px rgba(27, 34, 40, 0.18),
+    0 3px 10px rgba(27, 34, 40, 0.08);
+  opacity: 1 !important;
   overflow: hidden;
-  border: 1px solid var(--color-primary);
-  border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--color-bg-elevated) 96%, transparent);
-  box-shadow: var(--shadow-xl);
-  color: var(--color-primary);
-  font-size: var(--text-sm);
-  font-weight: 500;
-  white-space: nowrap;
+  pointer-events: none !important;
+  transform-origin: center;
+  will-change: transform;
+}
+
+.group-drag-ghost * {
+  pointer-events: none !important;
 }
 
 .tabs-scroll-btn {
@@ -1822,9 +1917,9 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border: 1px solid var(--color-border-light);
+  border: 1px solid transparent;
   border-radius: var(--radius-md);
-  background: var(--color-bg-elevated);
+  background: transparent;
   color: var(--color-text-tertiary);
   cursor: pointer;
   transition: color var(--duration-fast), background var(--duration-fast), border-color var(--duration-fast);
@@ -1841,10 +1936,12 @@ onBeforeUnmount(() => {
   height: 15px;
 }
 
-/* 书架搜索: 与分组标签同一行, 排在排序入口左侧。 */
+/* 书架搜索与排序下拉统一尺寸 */
 .shelf-search {
-  flex: 0 1 190px;
+  flex: 0 0 auto;
+  width: 176px;
   min-width: 0;
+  height: 30px;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -1853,17 +1950,19 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-md);
   background: var(--color-bg-elevated);
   color: var(--color-text-tertiary);
-  transition: border-color var(--duration-fast), color var(--duration-fast);
+  transition: width var(--duration-normal) var(--ease-out), border-color var(--duration-fast), box-shadow var(--duration-fast);
 }
 
 .shelf-search:focus-within {
-  border-color: rgba(201, 127, 58, 0.32);
+  width: 212px;
+  border-color: var(--color-primary);
+  box-shadow: var(--focus-ring);
   color: var(--color-text-secondary);
 }
 
 .shelf-search > svg {
-  width: 14px;
-  height: 14px;
+  width: 13px;
+  height: 13px;
   flex-shrink: 0;
 }
 
@@ -1872,7 +1971,7 @@ onBeforeUnmount(() => {
   min-width: 0;
   border: 0;
   background: transparent;
-  padding: 7px 0;
+  padding: 0;
   font-size: var(--text-xs);
   color: var(--color-text);
   outline: none;
@@ -1914,12 +2013,13 @@ onBeforeUnmount(() => {
 .sort-trigger {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 8px 5px 10px;
-  border: 1px solid transparent;
+  gap: 5px;
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--color-border-light);
   border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--color-text-tertiary);
+  background: var(--color-bg-elevated);
+  color: var(--color-text-secondary);
   font-size: var(--text-xs);
   font-weight: 500;
   line-height: 1.4;
@@ -1928,27 +2028,28 @@ onBeforeUnmount(() => {
 }
 
 .sort-trigger svg {
-  width: 14px;
-  height: 14px;
+  width: 13px;
+  height: 13px;
   flex-shrink: 0;
 }
 
 .sort-trigger .sort-caret {
-  width: 12px;
-  height: 12px;
-  opacity: 0.65;
+  width: 11px;
+  height: 11px;
+  opacity: 0.6;
   transition: transform var(--duration-fast);
 }
 
 .sort-trigger:hover {
-  color: var(--color-text-secondary);
+  color: var(--color-text);
   background: var(--color-bg-hover);
+  border-color: var(--color-border);
 }
 
 .sort-trigger.open {
   color: var(--color-text);
-  background: var(--color-bg-hover);
-  border-color: var(--color-border);
+  background: var(--color-bg-elevated);
+  border-color: var(--color-primary);
 }
 
 .sort-trigger.open .sort-caret {
@@ -2030,7 +2131,11 @@ onBeforeUnmount(() => {
 }
 
 .tab-item {
-  padding: var(--space-3) var(--space-5);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 11px;
   font-size: var(--text-sm);
   font-weight: 500;
   color: var(--color-text-tertiary);
@@ -2044,24 +2149,52 @@ onBeforeUnmount(() => {
   user-select: none;
 }
 
+.tab-item:first-child {
+  padding-left: 2px;
+}
+
+.tab-count {
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-full);
+  background: var(--color-bg-hover);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--color-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
 .tab-item:hover {
-  color: var(--color-text-secondary);
+  color: var(--color-text);
 }
 
 .tab-item.active {
   color: var(--color-primary);
+  font-weight: 600;
   border-bottom-color: var(--color-primary);
 }
 
-.tab-item.is-group-dragging {
-  opacity: 0.35;
+.tab-item.active .tab-count {
+  color: var(--color-primary);
+  background: rgba(var(--color-primary-rgb), 0.12);
 }
 
+.tab-item.is-group-dragging {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* 末尾留出悬浮底栏高度 */
 .shelf-grid-wrapper {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding-bottom: calc(76px + var(--space-6));
+  padding-bottom: calc(76px + var(--space-4));
   scrollbar-width: none;
   -ms-overflow-style: none;
 }
@@ -2176,25 +2309,55 @@ onBeforeUnmount(() => {
   transform: translate(-50%, 20px);
 }
 
+@media (max-width: 760px) {
+  .group-tabs {
+    flex-wrap: wrap;
+    gap: 4px 10px;
+    margin-bottom: var(--space-2);
+  }
+
+  .tabs-scroll {
+    flex: 1 1 100%;
+    order: 1;
+  }
+
+  .shelf-filter-bar {
+    order: 2;
+    width: 100%;
+    height: 34px;
+    margin-bottom: 4px;
+  }
+
+  .shelf-search,
+  .shelf-search:focus-within {
+    flex: 1 1 auto;
+    width: auto;
+  }
+
+  .shelf-search-input {
+    font-size: var(--text-sm);
+  }
+
+  .sort-trigger {
+    height: 32px;
+    padding: 0 10px;
+  }
+}
+
 @media (max-width: 640px) {
   .shelf-content {
     padding: 0 var(--space-4);
   }
 
-  /* 窄屏把搜索框压窄, 让分组标签仍有足够横向空间滚动。 */
-  .shelf-search {
-    flex: 0 1 116px;
-  }
-
   .shelf-header {
     align-items: center;
     gap: var(--space-3);
-    padding: var(--space-5) 0 var(--space-3);
+    padding: var(--space-3) 0 var(--space-2);
   }
 
   .shelf-title {
     flex: 0 0 auto;
-    font-size: var(--text-2xl);
+    font-size: var(--text-lg);
   }
 
   .shelf-actions {
@@ -2211,29 +2374,21 @@ onBeforeUnmount(() => {
   }
 
   .shelf-btn {
-    width: 42px;
-    min-width: 42px;
-    height: 42px;
-    min-height: 42px;
+    width: 34px;
+    min-width: 34px;
+    height: 34px;
+    min-height: 34px;
     padding: 0;
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-md);
   }
 
   .shelf-btn svg {
-    width: 19px;
-    height: 19px;
+    width: 17px;
+    height: 17px;
   }
 
   .shelf-btn-label {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    margin: -1px;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
-    white-space: nowrap;
-    border: 0;
+    display: none;
   }
 
   .batch-toolbar {
@@ -2259,9 +2414,11 @@ onBeforeUnmount(() => {
   .sort-trigger {
     gap: 0;
     justify-content: center;
-    min-width: 40px;
-    min-height: 40px;
-    padding: 5px 6px;
+    min-width: 34px;
+    width: 34px;
+    height: 32px;
+    min-height: 32px;
+    padding: 0;
   }
 
   .sort-trigger > span,
@@ -2269,4 +2426,93 @@ onBeforeUnmount(() => {
     display: none;
   }
 }
+/* 大屏放大一档控件尺寸 */
+@media (min-width: 1600px) {
+  .shelf-title {
+    font-size: var(--text-2xl);
+  }
+
+  .shelf-btn {
+    min-height: 40px;
+    padding: 0 15px;
+    gap: 7px;
+    font-size: 14px;
+    border-radius: var(--radius-lg);
+  }
+
+  .shelf-btn svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  .group-tabs {
+    min-height: 44px;
+  }
+
+  .tabs-scroll,
+  .shelf-filter-bar {
+    height: 44px;
+  }
+
+  .tab-item {
+    padding: 0 14px;
+    font-size: 14px;
+  }
+
+  .tab-count {
+    min-width: 21px;
+    height: 19px;
+    font-size: 11px;
+  }
+
+  .tabs-scroll-btn {
+    width: 32px;
+    height: 32px;
+  }
+
+  .tabs-scroll-btn svg {
+    width: 17px;
+    height: 17px;
+  }
+
+  .shelf-filter-bar {
+    gap: 10px;
+  }
+
+  .shelf-search {
+    width: 210px;
+    height: 36px;
+    padding: 0 12px;
+  }
+
+  .shelf-search:focus-within {
+    width: 248px;
+  }
+
+  .shelf-search > svg {
+    width: 15px;
+    height: 15px;
+  }
+
+  .shelf-search-input {
+    font-size: 13.5px;
+  }
+
+  .sort-trigger {
+    height: 36px;
+    padding: 0 12px;
+    font-size: 13.5px;
+  }
+
+  .sort-trigger svg {
+    width: 15px;
+    height: 15px;
+  }
+
+  .shelf-grid-wrapper {
+    padding-bottom: calc(100px + var(--space-4));
+  }
+}
+
+
 </style>

@@ -131,5 +131,6 @@ describe('backendErrors localization', () => {
       'Phản hồi quá lớn (2048 byte), đã dừng đọc',
     )
     expect(localizeErrorMessage('读取页面状态失败: closed')).toBe('Đọc trạng thái trang thất bại: closed')
+    expect(localizeErrorMessage('无法访问导出路径：/tmp/bad')).toBe('Không thể truy cập đường dẫn xuất: /tmp/bad')
   })
 })

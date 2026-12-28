@@ -874,6 +874,27 @@ fn eval_js_inner(
 const WEB_SHIM: &str = r#"  (function () {
   var S = function (v) { return v === undefined || v === null ? '' : String(v); };
 
+  // CSS.escape() 等价实现（class 名可能含 : / 等字符）。
+  function __cssEscapeIdent(value) {
+    var s = S(value), out = '';
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if (c === 0) out += '\uFFFD';
+      else if (c >= 0x80 || (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c === 0x2D || c === 0x5F) {
+        if ((i === 0 && c >= 0x30 && c <= 0x39) || (i === 1 && s.charCodeAt(0) === 0x2D && c >= 0x30 && c <= 0x39)) out += '\\' + c.toString(16) + ' ';
+        else out += s.charAt(i);
+      } else if (c <= 0x1F || c === 0x7F) out += '\\' + c.toString(16) + ' ';
+      else out += '\\' + s.charAt(i);
+    }
+    return out;
+  }
+
+  function __classNameSelector(classes) {
+    var out = '';
+    for (var i = 0; i < classes.length; i++) out += '.' + __cssEscapeIdent(classes[i]);
+    return out;
+  }
+
   function parseList(raw) {
     try {
       var list = JSON.parse(S(raw));
@@ -918,7 +939,7 @@ const WEB_SHIM: &str = r#"  (function () {
     el.getElementsByClassName = function (name) {
       var classes = S(name).split(/\s+/).filter(function (item) { return item; });
       if (!classes.length) return [];
-      return wrapElements(parseList(__web_dom_in(el.__scope, '.' + classes.join('.'), true)));
+      return wrapElements(parseList(__web_dom_in(el.__scope, __classNameSelector(classes), true)));
     };
     el.classList = {
       contains: function (name) { return (' ' + el.className + ' ').indexOf(' ' + S(name) + ' ') >= 0; }
@@ -980,7 +1001,7 @@ const WEB_SHIM: &str = r#"  (function () {
     getElementsByClassName: function (name) {
       var classes = S(name).split(/\s+/).filter(function (item) { return item; });
       if (!classes.length) return [];
-      return wrapElements(parseList(__web_dom('.' + classes.join('.'), true)));
+      return wrapElements(parseList(__web_dom(__classNameSelector(classes), true)));
     },
     createElement: function (tag) {
       return wrapElement({ tag: S(tag), id: '', className: '', text: '', innerHTML: '', outerHTML: '<' + S(tag) + '></' + S(tag) + '>', attrs: {} }, null);
@@ -1184,6 +1205,13 @@ fn install_web_page_globals<'js>(
         "__web_dom",
         Func::new(move |selector: String, all: Opt<bool>| -> String {
             web_dom_json(&dom_page, &selector, all.0.unwrap_or(true))
+        }),
+    )?;
+    // 元素级查询把 __scope 的 outerHTML 传回来。
+    globals.set(
+        "__web_dom_in",
+        Func::new(|html: String, selector: String, all: Opt<bool>| -> String {
+            web_dom_json(&html, &selector, all.0.unwrap_or(true))
         }),
     )?;
     let id_page = page.clone();
@@ -3080,6 +3108,8 @@ const JS_PRELUDE: &str = r#"(function (g) {
   // 函数 —— 取不到就是 login is not defined, 发现页整块失效。
   src.loginUrl = si.loginUrl;
   src.loginUi = si.loginUi;
+  src.getLoginUrl = function () { return S(si.loginUrl); };
+  src.getLoginUi = function () { return S(si.loginUi); };
   // legado 的 `getVariable()` 在**无值**时返回空串，不是 `undefined`/`null`。
   //
   // 书源普遍写 `var v = source.getVariable(); if (v == "") { set(0); }` 做首次
@@ -6592,6 +6622,20 @@ mod tests {
     }
     use super::*;
 
+    #[test]
+    fn source_login_ui_getter_matches_legado_bean_property() {
+        let source = crate::model::book_source::BookSource {
+            book_source_url: "https://source.example/".to_string(),
+            login_ui: Some("[{\"name\":\"登录\"}]".to_string()),
+            ..Default::default()
+        };
+        let output = with_source(&source, || {
+            eval_js("typeof source.getLoginUi + '|' + source.getLoginUi()", "", "")
+        })
+        .expect("source.getLoginUi() 应当可调用");
+        assert_eq!(output, "function|[{\"name\":\"登录\"}]");
+    }
+
     /// `java.url` 必须取到当前请求地址, `urlNoQuery` 去掉 query。
     ///
     /// legado 里脚本的 `java` 是 `AnalyzeUrl` 实例, 上面有 `url`/`urlNoQuery`
@@ -7855,29 +7899,23 @@ mod tests {
         });
     }
 
-    /// 封面解密（issue #23）：`coverDecodeJs` 的 `result` 是**字节**，返回值也是字节。
-    ///
-    /// 18mh 的规则是
-    /// `java.createSymmetricCrypto("AES/CBC/NoPadding", key, iv).decrypt(result)`，
-    /// 密文与明文都含 ≥0x80 的字节。若 `result` 按字符串注入、`decrypt` 按
-    /// UTF-8 文本返回，解出来必然是花图 —— 这条用例把字节往返钉死。
+    /// `coverDecodeJs` 的输入和返回值都必须是原始字节。
     #[test]
     fn cover_decode_js_returns_raw_image_bytes() {
-        // AES-128/CBC/NoPadding, key/iv 取自 18mh 书源；明文是一个 JPEG 头
-        // + 0x00..0x3F + 尾部标记，长度 96（16 的整数倍）。
+        // AES-128/CBC/NoPadding；明文为 JPEG 头 + 0x00..0x3F + 尾部标记。
         let cipher_hex = "\
-            093de3b1fc4af46ff223ac4c8bdb076a2cd8265cb34aa1f5b2108d081a019956\
-            d014684a3ea5f29b05c20175c3d50f1e78835c48eef745af103df74d525e9010080\
-            cbb77195f73e94364a9dd5237613c674c340a17dc360501cb9b9ba5835b8b";
+            22f2953da45cbb8b80170b7da3808d0faa882724385d4c81e86e6bbaf30c05b8\
+            50b7ea440d380f3b01e6e64298f33b0862883bc93c338b3eb5082d4ff84266fc\
+            100784f295b16b043c08a99921500bfcbc4d17a5f3f32601883ea5a72364b0d6";
         let cipher: Vec<u8> = (0..cipher_hex.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&cipher_hex[i..i + 2], 16).unwrap())
             .collect();
-        let rule = r#"java.createSymmetricCrypto("AES/CBC/NoPadding", "f5d965df75336270", "97b60394abc2fbe1").decrypt(result)"#;
+        let rule = r#"java.createSymmetricCrypto("AES/CBC/NoPadding", "0011223344556677", "0123456789abcdef").decrypt(result)"#;
 
         let source = BookSource {
             book_source_name: "封面解密".to_string(),
-            book_source_url: "https://18mh.example".to_string(),
+            book_source_url: "https://source.example".to_string(),
             cover_decode_js: Some(rule.to_string()),
             ..Default::default()
         };
@@ -8163,5 +8201,36 @@ mod tests {
             json!({"opened": 0, "failure": "验证尚未完成"})
         );
     }
-}
 
+    #[test]
+    fn webjs_get_elements_by_class_name_escapes_tailwind_class_names() {
+        let html = r#"<div class="grid grid-cols-1 md:grid-cols-4 gap-3 text-sm"><a class="item" href="/1">第1章</a></div>"#;
+        assert_eq!(
+            eval_web_js(
+                "document.getElementsByClassName('grid grid-cols-1 md:grid-cols-4 gap-3 text-sm').length",
+                html,
+                "https://example.test",
+            )
+            .unwrap(),
+            "1"
+        );
+        assert_eq!(
+            eval_web_js(
+                r#"document.querySelector('div').getElementsByClassName('grid grid-cols-1 md:grid-cols-4 gap-3 text-sm').length"#,
+                html,
+                "https://example.test",
+            )
+            .unwrap(),
+            "1"
+        );
+        assert_eq!(
+            eval_web_js(
+                "document.getElementsByClassName('md:first').length",
+                r#"<div class="md:first">x</div>"#,
+                "https://example.test",
+            )
+            .unwrap(),
+            "1"
+        );
+    }
+}

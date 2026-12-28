@@ -9,6 +9,7 @@
       'surface-open': surface !== null,
       'settings-surface-open': surface === 'settings',
       'reader-surface-open': surface === 'reader-panel',
+      'manga-titlebar': isMangaReader,
     }"
     :style="titlebarStyle"
   >
@@ -56,20 +57,31 @@ import { useRoute } from 'vue-router'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { t } from '../i18n'
 import { useReaderStore } from '../stores/reader'
+import { useSourceStore } from '../stores/source'
 import { useAppStore } from '../stores/app'
 import { isTauriRuntime } from '../api/transport'
+import { isImageBook } from '../utils/bookType'
 
 const { surface = null } = defineProps<{
   surface?: 'settings' | 'reader-panel' | null
 }>()
 
 const readerStore = useReaderStore()
+const sourceStore = useSourceStore()
 const appStore = useAppStore()
 const route = useRoute()
 const isTauri = isTauriRuntime()
 const appWindow = isTauri ? getCurrentWindow() : null
 const isMaximized = ref(false)
 const isReader = computed(() => route.name === 'reader')
+const currentSource = computed(() => sourceStore.sources.find((source) => (
+  source.bookSourceUrl.replace(/\/+$/, '')
+    === (readerStore.book?.origin || '').replace(/\/+$/, '')
+)))
+const isMangaReader = computed(() => isReader.value && isImageBook(
+  readerStore.book,
+  currentSource.value?.bookSourceType,
+))
 /** 上/下工具栏是否呼出。有背景图时标题栏要和工具栏一起变成同一层毛玻璃，
  *  否则顶部会重新出现"标题栏透图、工具栏带色"的材质分层。 */
 const readerControlsVisible = computed(() => readerStore.readerControlsVisible)
@@ -96,6 +108,13 @@ const titlebarStyle = computed(() => {
     : 'var(--color-bg-elevated)'
 
   if (isReader.value) {
+    if (isMangaReader.value) {
+      return {
+        '--titlebar-surface-background': '#17191d',
+        background: 'var(--manga-reader-bg, #0d0e10)',
+        color: '#eef0f2',
+      }
+    }
     const readerBackground = readerStore.readerTheme
     const readerFontColor = readerBackground.fontColor
     // 有背景图且工具栏呼出时，标题栏也铺同一层主题色玻璃：工具栏已经用
@@ -191,6 +210,8 @@ onBeforeUnmount(() => cleanup())
 
 .titlebar.reader-titlebar {
   border-bottom-color: transparent;
+  /* 与外壳阅读背景同帧切换，避免残留上一页底色。 */
+  transition: none;
 }
 
 /* 标题栏背景图：与正文区使用同一张图、同一个图片透明度。
@@ -235,6 +256,17 @@ onBeforeUnmount(() => cleanup())
   -webkit-backdrop-filter: blur(16px) saturate(130%);
 }
 
+.titlebar.reader-titlebar.manga-titlebar {
+  border-bottom-color: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  text-shadow: none;
+}
+
+.titlebar.manga-titlebar .titlebar-title {
+  opacity: 0;
+}
+
 .titlebar.has-custom-background {
   border-bottom-color: color-mix(in srgb, currentColor 10%, transparent);
   /* 背景图铺在外壳最底层, 标题栏叠在其上并做毛玻璃, 图才能连续地穿过顶部。 */
@@ -258,6 +290,11 @@ onBeforeUnmount(() => cleanup())
   display: flex;
   align-items: center;
   padding-left: 14px;
+}
+
+/* 与下方顶栏 logo 对齐 */
+.titlebar:not(.reader-titlebar) .titlebar-drag {
+  padding-left: var(--space-6, 24px);
 }
 
 .titlebar-title {

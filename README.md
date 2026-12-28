@@ -54,6 +54,7 @@ Switch display languages on-the-fly anytime in **Settings → Language** (`Cài 
 - **Local-First**: Zero reliance on cloud servers or external accounts; data stays securely on your machine.
 - **Legado Ecosystem Compatibility**: Seamlessly import, parse, and restore Legado book sources, RSS feeds, and backup archives.
 - **Multi-Language Support**: Fully localized interface in English, Vietnamese, and Simplified Chinese with instant switching.
+- **Image & Manga Source Reader**: Dedicated reading mode for manga/image book sources with continuous vertical scroll, per-image progress tracking, and chapter navigation.
 - **Complete Source DevTools**: Import, edit, test, and debug book sources and login sessions directly within the desktop UI.
 - **Highly Customizable Reader**: Tailor typography, themes, fonts, paging animations, window transparency, and background images.
 - **Diverse TTS Engines**: Listen to books using system speech voices or cloud-based API speech providers (OpenAI, Fish Audio, ElevenLabs, Azure, Edge).

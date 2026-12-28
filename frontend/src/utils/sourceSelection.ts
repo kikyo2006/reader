@@ -9,6 +9,35 @@ export function getVisibleSelection<T>(
   return visibleItems.filter((item) => selectedKeys.has(keyOf(item)))
 }
 
+/** 按原列表的插入槽位移动一项。 */
+export function moveItemToInsertionSlot<T>(
+  items: T[],
+  keyOf: (item: T) => string,
+  draggedKey: string,
+  insertionSlot: number,
+) {
+  const from = items.findIndex((item) => keyOf(item) === draggedKey)
+  if (from < 0) return items
+  const slot = Math.max(0, Math.min(insertionSlot, items.length))
+  if (slot === from || slot === from + 1) return items
+  const next = [...items]
+  const [dragged] = next.splice(from, 1)
+  if (!dragged) return items
+  next.splice(slot > from ? slot - 1 : slot, 0, dragged)
+  return next
+}
+
+/** 写入连续 customOrder（手机端 upOrder 语义）。 */
+export function withSequentialSourceOrder<T extends { customOrder?: number }>(
+  items: T[],
+  startIndex = 0,
+) {
+  return items.map((item, index) => ({
+    ...item,
+    customOrder: startIndex + index,
+  }))
+}
+
 export function toBookSourceDeletePayload(sources: Pick<BookSource, 'bookSourceUrl'>[]) {
   return sources.map((source) => ({ bookSourceUrl: source.bookSourceUrl }))
 }
@@ -153,6 +182,29 @@ export function filterBookSources(
       || (isFilteringInvalid ? sourceHasInvalidGroup(source) : source.bookSourceGroup?.includes(filterGroup))
     return matchesText && matchesGroup
   })
+}
+
+/** 排序分组：0 置顶，1 新增，2 普通，3 沉底。 */
+function bookSourceSortGroup(source: BookSource): number {
+  const order = source.customOrder ?? 0
+  if (order < 0) return 0
+  if (order > 0) return 3
+  return source.addedAt != null ? 1 : 2
+}
+
+/** 书源默认排序：置顶 → 新增 → 普通 → 沉底。 */
+export function compareBookSources(a: BookSource, b: BookSource): number {
+  const ga = bookSourceSortGroup(a)
+  const gb = bookSourceSortGroup(b)
+  if (ga !== gb) return ga - gb
+  const byName = () => a.bookSourceName.localeCompare(b.bookSourceName, 'zh-Hans-CN')
+  if (ga === 0 || ga === 3) {
+    return (a.customOrder ?? 0) - (b.customOrder ?? 0) || byName()
+  }
+  if (ga === 1) {
+    return (b.addedAt ?? 0) - (a.addedAt ?? 0) || byName()
+  }
+  return byName()
 }
 
 export function getBookSourceStats(allSources: BookSource[], filteredSources: BookSource[]) {

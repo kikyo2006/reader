@@ -525,6 +525,11 @@ const REGEX_TRANSLATIONS: Array<{
     en: 'Failed to read page state: $1',
     vi: 'Đọc trạng thái trang thất bại: $1',
   },
+  {
+    pattern: /^无法访问导出路径[：:]\s*(.+)$/s,
+    en: 'Unable to access export path: $1',
+    vi: 'Không thể truy cập đường dẫn xuất: $1',
+  },
 ]
 
 function applyRule(
