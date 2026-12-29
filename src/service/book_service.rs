@@ -1284,9 +1284,34 @@ impl BookService {
         let (body, url) = (res.body.clone(), if res.url.trim().is_empty() { book_url.to_string() } else { res.url.clone() });
         self.run_source_task_with_browser(user_ns, source, browser, move |source| {
             with_book_context(Some(book_ctx), || {
-                RuleEngine::new().unwrap().chapter_list(source, &body, &url, Some(&source_key))
+                RuleEngine::new()
+                    .unwrap()
+                    .chapter_list_page(source, &body, &url, Some(&source_key))
             })
         }).await
+    }
+
+    async fn run_toc_pre_update_js(
+        &self,
+        user_ns: &str,
+        source: &BookSource,
+        toc_url: &str,
+    ) -> Result<(), AppError> {
+        if source
+            .rule_toc
+            .as_ref()
+            .and_then(|rule| rule.pre_update_js.as_deref())
+            .is_none_or(|script| script.trim().is_empty())
+        {
+            return Ok(());
+        }
+        let base_url = toc_url.to_string();
+        self.run_source_task(user_ns, source, move |source| {
+            RuleEngine::new()
+                .unwrap()
+                .run_toc_pre_update_js(source, &base_url)
+        })
+        .await
     }
 
     async fn parse_info_page(
@@ -2764,6 +2789,9 @@ impl BookService {
             clear_show_browser_request();
             let value = crate::parser::js::eval_explore_action(&action, &source_key, &info_map);
             let effects = crate::parser::js::take_login_effects();
+            if effects.explore_refresh {
+                crate::parser::js::explore_kinds_cache_clear();
+            }
             let intents = crate::parser::js::take_explore_intents();
             let browser = take_show_browser_request();
             let logs = take_js_logs();
@@ -2980,11 +3008,16 @@ impl BookService {
                 if toc_url.is_empty() {
                     return Err(AppError::BadRequest("请输入目录链接".to_string()));
                 }
+                self.run_toc_pre_update_js(user_ns, source, toc_url).await?;
                 let res = self
                     .fetch_source_url(user_ns, source, toc_url, &source.book_source_url, "")
                     .await?;
-                let (chapters, _next_urls) =
+                let (mut chapters, _next_urls) =
                     self.parse_toc_page(user_ns, source, &res, toc_url, None).await?;
+                self.source_scope(user_ns, source, || {
+                    self.parser
+                        .finalize_chapter_list(source, &mut chapters, toc_url)
+                })?;
                 let mut index = 0i32;
                 let chapters: Vec<BookChapter> = chapters
                     .into_iter()
@@ -3142,6 +3175,23 @@ impl BookService {
         toc_url: &str,
         browser: Option<crate::service::source_browser::BrowserHandler>,
     ) -> Result<(Vec<BookChapter>, ChapterPagination), AppError> {
+        if toc_requires_full_finalization(source) {
+            let (chapters, visited_urls) = self
+                .get_chapter_list_with_pagination(user_ns, source, toc_url, browser)
+                .await?;
+            let seen_chapter_urls = chapters.iter().map(|chapter| chapter.url.clone()).collect();
+            let pagination = ChapterPagination {
+                user_ns: user_ns.to_string(),
+                source: source.clone(),
+                toc_url: toc_url.to_string(),
+                visited_urls,
+                pending_urls: Vec::new(),
+                seen_chapter_urls,
+                next_index: chapters.len() as i32,
+            };
+            return Ok((chapters, pagination));
+        }
+        self.run_toc_pre_update_js(user_ns, source, toc_url).await?;
         let res = self
             .fetch_source_url_with_browser(
                 user_ns,
@@ -3368,6 +3418,7 @@ impl BookService {
         toc_url: &str,
         browser: Option<crate::service::source_browser::BrowserHandler>,
     ) -> Result<(Vec<BookChapter>, Vec<String>), AppError> {
+        self.run_toc_pre_update_js(user_ns, source, toc_url).await?;
         let mut all_chapters = Vec::new();
         let mut visited_page_urls = std::collections::HashSet::new();
         let mut seen_chapter_urls = std::collections::HashSet::new();
@@ -3413,19 +3464,25 @@ impl BookService {
             .collect();
 
         if pending_urls.len() > 1 {
-            // Multiple URLs from option dropdown - fetch all pages
-            for url in pending_urls {
-                if visited_page_urls.contains(&url) {
-                    continue;
-                }
-                visited_page_urls.insert(url.clone());
-
+            let page_results = futures::stream::iter(
+                pending_urls
+                    .into_iter()
+                    .filter(|url| !visited_page_urls.contains(url)),
+            )
+            .map(|url| async move {
                 let res = self
                     .fetch_source_url(user_ns, source, &url, &source.book_source_url, "")
                     .await?;
                 let (chapters, _) =
                     self.parse_toc_page(user_ns, source, &res, toc_url, None).await?;
-
+                Ok::<_, AppError>((url, chapters))
+            })
+            .buffered(8)
+            .collect::<Vec<_>>()
+            .await;
+            for page_result in page_results {
+                let (url, chapters) = page_result?;
+                visited_page_urls.insert(url);
                 for ch in chapters {
                     if seen_chapter_urls.contains(&ch.url) {
                         continue;
@@ -3480,6 +3537,10 @@ impl BookService {
             }
         }
 
+        self.source_scope(user_ns, source, || {
+            self.parser
+                .finalize_chapter_list(source, &mut all_chapters, toc_url)
+        })?;
         Ok((all_chapters, visited_page_urls.into_iter().collect()))
     }
 
@@ -3613,7 +3674,7 @@ impl BookService {
             let parse = || {
                 crate::parser::js::with_http_context(context, || {
                     with_book_context(book_ctx, || {
-                        parser.content(&source, &body, &url, Some(&source_key))
+                        parser.content_page(&source, &body, &url, Some(&source_key))
                     })
                 })
             };
@@ -3755,14 +3816,16 @@ impl BookService {
 
         let mut all_content = String::new();
         let mut visited_urls = std::collections::HashSet::new();
-        let mut current_url = chapter_url.to_string();
+        let mut pending_urls = std::collections::VecDeque::from([chapter_url.to_string()]);
+        let mut first_page_body: Option<String> = None;
+        let mut first_page_url: Option<String> = None;
         let book_ctx = self.js_book_context(user_ns, book_url, chapter_url).await;
 
         // Follow pagination to get all content pages
-        loop {
+        while let Some(current_url) = pending_urls.pop_front() {
             if visited_urls.contains(&current_url) {
-                tracing::debug!("get_content detected loop, breaking");
-                break;
+                tracing::debug!("get_content skipped visited page: {}", current_url);
+                continue;
             }
             visited_urls.insert(current_url.clone());
 
@@ -3784,6 +3847,10 @@ impl BookService {
                 // 请求失败就是失败, 没有可兜底的内容。
                 Err(e) => return Err(e),
             };
+            if first_page_body.is_none() {
+                first_page_body = Some(res.body.clone());
+                first_page_url = Some(res.url.clone());
+            }
             tracing::debug!("get_content fetch done, body len={}", res.body.len());
             // 正文规则里往往会触发书源脚本与段评请求, 这是最耗时的一步
             notify(ContentLoadStage::Parsing);
@@ -3812,23 +3879,57 @@ impl BookService {
             }
 
             // Check for next page
-            if let Some(next_url) = self.source_scope(user_ns, source, || {
-                self.parser.next_content_url(source, &res.body, &res.url)
-            })? {
+            let next_urls = self.source_scope(user_ns, source, || {
+                self.parser.next_content_urls(source, &res.body, &res.url)
+            })?;
+            for next_url in next_urls {
                 tracing::debug!("get_content found next_url: {}", next_url);
                 if should_follow_content_page(chapter_url, &current_url, &next_url) {
-                    current_url = next_url;
+                    pending_urls.push_back(next_url);
                 } else {
-                    tracing::debug!("get_content next_url appears to be next chapter, stopping");
-                    break;
+                    tracing::debug!("get_content ignored next chapter url: {}", next_url);
                 }
-            } else {
-                tracing::debug!("get_content no more pages");
-                break;
+            }
+        }
+
+        if let (Some(body), Some(url)) = (&first_page_body, &first_page_url) {
+            let sub_content = self.source_scope(user_ns, source, || {
+                self.parser
+                    .sub_content(source, body, url, Some(book_url))
+            })?;
+            if !sub_content.is_empty() {
+                let sub_content = if sub_content.to_ascii_lowercase().starts_with("http") {
+                    self.fetch_source_url_with_browser(
+                        user_ns,
+                        source,
+                        &sub_content,
+                        &source.book_source_url,
+                        "",
+                        browser.clone(),
+                    )
+                    .await?
+                    .body
+                } else {
+                    sub_content
+                };
+                if !sub_content.trim().is_empty() {
+                    if !all_content.is_empty() {
+                        all_content.push('\n');
+                    }
+                    all_content.push_str(&sub_content);
+                }
             }
         }
 
         tracing::debug!("get_content final content len={}", all_content.len());
+        all_content = self.source_scope(user_ns, source, || {
+            self.parser.finalize_content(
+                source,
+                &all_content,
+                chapter_url,
+                Some(book_url),
+            )
+        })?;
         // 阅读页会统一渲染章节标题；书源正文若自带开头标题会重复显示。
         // 与 Legado 的“去除重复标题”对应，只剥离开头第一个标题块。
         all_content = strip_leading_content_title(&all_content, chapter_title);
@@ -4281,9 +4382,10 @@ impl BookService {
             }
             if let Some(toc_url) = book.toc_url.as_deref().filter(|u| !u.is_empty()) {
                 let name = md5_hex(toc_url);
-                // 两代修订都要钉住，否则 v2/v3 里没被认出的那一份会被当成孤儿。
+                // 多代修订都要钉住，否则旧修订里没被认出的那一份会被当成孤儿。
                 pinned_toc.insert(format!("{name}.v2.json"));
                 pinned_toc.insert(format!("{name}.v3.json"));
+                pinned_toc.insert(format!("{name}.v4.json"));
             }
         }
 
@@ -5996,8 +6098,8 @@ impl BookService {
     // Chapter list cache methods
     fn chapter_list_cache_path(&self, user_ns: &str, toc_url: &str) -> PathBuf {
         let name = md5_hex(toc_url);
-        // v3：目录去重与 formatJs 语义修正，旧缓存作废重拉。
-        let revision = "v3";
+        // v4：目录全局格式化与完整分页语义修正，旧缓存作废重拉。
+        let revision = "v4";
         self.storage_dir
             .join("data")
             .join(user_ns)
@@ -6613,6 +6715,18 @@ fn parse_window_rate(rate: &str) -> Option<(usize, u64)> {
         return None;
     }
     Some((limit, window))
+}
+
+fn toc_requires_full_finalization(source: &BookSource) -> bool {
+    source.rule_toc.as_ref().is_some_and(|rule| {
+        rule.format_js
+            .as_deref()
+            .is_some_and(|script| !script.trim().is_empty())
+            || rule
+                .chapter_list
+                .as_deref()
+                .is_some_and(|list| list.trim_start().starts_with('-'))
+    })
 }
 
 fn should_follow_content_page(chapter_url: &str, current_url: &str, next_url: &str) -> bool {
