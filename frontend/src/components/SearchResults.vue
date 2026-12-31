@@ -122,7 +122,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { useBookshelfStore } from '../stores/bookshelf'
 import { useAppStore } from '../stores/app'
 import { useSourceStore } from '../stores/source'
@@ -141,7 +142,10 @@ import {
   searchMergeKey,
   shelfMatchKey,
 } from '../utils/searchRank'
-import { SearchPageProgress } from '../utils/searchPageProgress'
+import {
+  SearchPageProgress,
+  shouldContinueSearchPages,
+} from '../utils/searchPageProgress'
 import BookGrid from './BookGrid.vue'
 import BookDetailModal from './BookDetailModal.vue'
 import { showContextMenu } from '../composables/useContextMenu'
@@ -158,6 +162,7 @@ const emit = defineEmits<{
 const shelfStore = useBookshelfStore()
 const appStore = useAppStore()
 const sourceStore = useSourceStore()
+const route = useRoute()
 
 const {
   searchKey,
@@ -182,7 +187,7 @@ let searchLastIndex = -1
  *
  * 多源搜索的“更多”有两层：书源清单还没走完（`lastIndex < 总数`），以及
  * 同一批书源还有下一页（legado 滚动到底 `searchPage++`）。第二层以前完全
- * 缺失，所以 JSON 接口站点（如搬山人）只能看到第 1 页。
+ * 缺失，所以部分站点只能看到第 1 页。
  */
 const searchPage = ref(1)
 /** 本次搜索后端是否报告「这一页还有结果」。 */
@@ -211,6 +216,11 @@ const searchPaused = ref(false)
 const resultsContainerRef = ref<HTMLElement | null>(null)
 const showBookDetail = ref(false)
 const selectedBook = ref<Book | SearchBook | null>(null)
+
+// keep-alive 会把滚动容器移出文档并清空 scrollTop；在滚动时记录位置，
+// 重新激活时恢复（onDeactivated 执行时 DOM 已移走，读不到原位置）。
+let savedScrollTop = 0
+let searchViewActive = true
 
 const sourceByUrl = computed(() => {
   return new Map(sourceStore.sources.map((source) => [source.bookSourceUrl, source]))
@@ -360,6 +370,7 @@ function handleResultsScroll() {
   const el = resultsContainerRef.value
   if (!el) return
   const { scrollTop, scrollHeight, clientHeight } = el
+  if (searchViewActive) savedScrollTop = scrollTop
   if (scrollTop + clientHeight < scrollHeight - 240) return
   if (renderedLimit.value < rankedResults.value.length) {
     renderedLimit.value = Math.min(
@@ -463,6 +474,32 @@ function backToShelf() {
   resultsFromCache.value = false
   emit('back')
   sourceStore.clearSources()
+}
+
+// 搜索页嵌在 `/` 里，Esc 等价于「返回书架」：已打开的弹层或输入法先消费。
+function handleSearchEscape(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || event.repeat || event.isComposing) return
+  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+  if (event.defaultPrevented) return
+  if (route.name !== 'home') return
+  // 顶栏面板打开时不退搜索。
+  if (appStore.showSettingsDrawer
+    || appStore.showSourceManager
+    || appStore.showUserManager
+    || appStore.showWebdavManager
+    || appStore.showBookmarkManager
+    || appStore.showTxtTocRuleManager
+    || appStore.showReplaceRuleManager
+    || appStore.showLoginModal) return
+  if (showBookDetail.value) {
+    showBookDetail.value = false
+    return
+  }
+  const target = event.target as HTMLElement | null
+  if (target && typeof target.closest === 'function'
+    && target.closest('select, textarea, [contenteditable="true"]')) return
+  event.preventDefault()
+  backToShelf()
 }
 
 function ensureSearchSelection() {
@@ -719,7 +756,10 @@ function streamSearch(key: string, sessionKey: string, startIndex: number, pageN
     // 同一页可能分多批扫完。只有本页出现了此前没见过的书才继续翻页；
     // 部分站点会把超出范围的页码钳回第 1 页，若只看“结果非空”就会
     // 永远重复同一页。这里停止无新增的书页，但不会丢弃任何新结果。
-    hasMorePages.value = pageProgress.hasNewResults
+    hasMorePages.value = shouldContinueSearchPages(
+      payload?.hasMorePages,
+      pageProgress.hasNewResults,
+    )
     hasMoreSources.value = payload?.hasMore === true
     // 还有更多（后端分页）时不能标 complete，否则回来不会再续。
     // 「这一页的书源已经全部扫完」就是一个可复用的完整快照；是否还有
@@ -831,6 +871,7 @@ watch(enabledSourceSignature, (next, previous) => {
 })
 
 onMounted(async () => {
+  window.addEventListener('keydown', handleSearchEscape)
   // Always refresh the source list on mount so the group/source dropdowns
   // reflect any add/delete/edit done in the source manager since last visit.
   await sourceStore.fetchSources(true).catch(() => undefined)
@@ -839,6 +880,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener('keydown', handleSearchEscape)
   flushPendingResults()
   // 卸载前补一次落库：虽然每收到一批就写过了，但「最后一批刚 push 完就切走」
   // 这种时刻，响应式赋值与写缓存之间可能还没轮到执行 —— 补这一次能兜住。
@@ -867,6 +909,18 @@ onUnmounted(() => {
   searchGeneration += 1
   closeEventSource()
   // 只关流、落会话缓存；封面缓存不动 —— 临时进阅读页还会回来，删了就得整屏重下。
+})
+
+onDeactivated(() => {
+  searchViewActive = false
+})
+
+onActivated(() => {
+  searchViewActive = true
+  const el = resultsContainerRef.value
+  if (el && savedScrollTop > 0) {
+    el.scrollTop = savedScrollTop
+  }
 })
 
 // Clicking a search result (card body or cover) always opens the detail modal.

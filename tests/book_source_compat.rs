@@ -142,7 +142,7 @@ fn url_analyzer_supports_inline_js_page_choices_headers_and_response_type() {
 fn url_analyzer_encodes_get_query_with_declared_charset() {
     let source = BookSource {
         book_source_name: "GBK query".to_string(),
-        book_source_url: "https://b.faloo.com".to_string(),
+        book_source_url: "https://gbk.example.test".to_string(),
         ..Default::default()
     };
 
@@ -229,6 +229,34 @@ fn jsonpath_supports_embedded_path_templates() {
     assert_eq!(
         jsonpath::jsonpath_first_string(&value, "作者：{$.data.author}"),
         Some("作者：作者".to_string())
+    );
+}
+
+#[test]
+fn json_book_info_interpolates_single_brace_path_in_toc_url() {
+    let source = book_source_from_value(json!({
+        "bookSourceName": "JSON 目录地址",
+        "bookSourceUrl": "https://api.example.test",
+        "ruleBookInfo": {
+            "name": "$.data.title",
+            "tocUrl": "https://api.example.test/player/pagelist?bvid={$.data.bvid}"
+        }
+    }))
+    .unwrap();
+    let body = json!({"data":{"title":"示例书","bvid":"BV123"}}).to_string();
+
+    let info = RuleEngine::new()
+        .unwrap()
+        .book_info(
+            &source,
+            &body,
+            "https://api.example.test/view?bvid=BV123",
+            "https://api.example.test/view?bvid=BV123",
+        );
+
+    assert_eq!(
+        info.toc_url.as_deref(),
+        Some("https://api.example.test/player/pagelist?bvid=BV123")
     );
 }
 

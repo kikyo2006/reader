@@ -454,6 +454,40 @@
             </div>
           </section>
 
+          <section v-if="isDesktopApp" v-show="activeSettingsTab === 'common'" class="drawer-section">
+            <h3 class="section-title">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
+                <path d="M12 3 5 6v5c0 4.5 3 8.5 7 10 4-1.5 7-5.5 7-10V6l-7-3Z" />
+                <path d="m9 12 2 2 4-4" />
+              </svg>
+              {{ t('settings.autoVerify.title') }}
+            </h3>
+            <div class="setting-switch-row">
+              <div class="setting-switch-copy">
+                <span>{{ t('settings.autoVerify.enable') }}</span>
+                <small>
+                  {{
+                    appStore.autoSourceVerification
+                      ? t('settings.autoVerify.enableDescOn')
+                      : t('settings.autoVerify.enableDescOff')
+                  }}
+                </small>
+              </div>
+              <button
+                class="switch-control"
+                :class="{ on: appStore.autoSourceVerification }"
+                type="button"
+                role="switch"
+                :aria-checked="appStore.autoSourceVerification"
+                :disabled="savingAutoSourceVerification"
+                :aria-label="t('settings.autoVerify.enableAria')"
+                @click="toggleAutoSourceVerification"
+              >
+                <span></span>
+              </button>
+            </div>
+          </section>
+
           <section v-show="activeSettingsTab === 'appearance'" class="drawer-section">
             <h3 class="section-title">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
@@ -716,6 +750,7 @@ const recordingBossKey = ref(false)
 const recordingBorderlessShortcut = ref(false)
 const recordingTitlebarShortcut = ref(false)
 const searchConcurrencyDraft = ref(String(appStore.searchConcurrency))
+const savingAutoSourceVerification = ref(false)
 
 function applySearchConcurrency(value: string) {
   const normalized = normalizeSearchConcurrency(value)
@@ -725,6 +760,24 @@ function applySearchConcurrency(value: string) {
 
 function changeLanguage(lang: SupportedLocale) {
   appStore.setLanguage(lang)
+}
+
+async function toggleAutoSourceVerification() {
+  if (savingAutoSourceVerification.value) return
+  savingAutoSourceVerification.value = true
+  try {
+    const enabled = await appStore.setAutoSourceVerification(
+      !appStore.autoSourceVerification,
+    )
+    appStore.showToast(
+      enabled ? t('settings.autoVerify.enabledToast') : t('settings.autoVerify.disabledToast'),
+      'success',
+    )
+  } catch (error) {
+    appStore.showToast((error as Error).message || t('settings.autoVerify.saveFailed'), 'error')
+  } finally {
+    savingAutoSourceVerification.value = false
+  }
 }
 
 /**
